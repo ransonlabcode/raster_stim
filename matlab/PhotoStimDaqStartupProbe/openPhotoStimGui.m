@@ -36,7 +36,7 @@ ui.schedule = uicontrol(hFig,'Style','popupmenu', ...
 uicontrol(hFig,'Style','text','String','Spatial pattern', ...
     'HorizontalAlignment','left','Position',[20 604 150 22]);
 ui.pattern = uicontrol(hFig,'Style','popupmenu', ...
-    'String',{'Stripes','Checkerboard (100 px)'},'Value',1, ...
+    'String',{'Stripes','Checkerboard (100 px)','All high','TEST: constant high'},'Value',1, ...
     'Tag','PhotoStimGuiPattern','BackgroundColor','white','Position',[175 603 170 25]);
 ui.resetCounter = uicontrol(hFig,'Style','pushbutton','String','RESET COUNTER', ...
     'Tag','PhotoStimGuiResetCounter','Position',[320 634 130 30], ...
@@ -51,7 +51,7 @@ ui.statusText = uicontrol(hFig,'Style','text','String','Not prepared', ...
     'HorizontalAlignment','left','Position',[620 672 470 28]);
 
 ui.infoPanel = uipanel(hFig,'Title','Status','Units','pixels', ...
-    'Position',[20 475 550 145], ...
+    'Position',[20 420 550 145], ...
     'BackgroundColor','white');
 infoCount = 18;
 ui.infoLabels = gobjects(infoCount,1);
@@ -66,7 +66,7 @@ for k=1:infoCount
         'Position',[x y 265 14]);
 end
 ui.log = uicontrol(hFig,'Style','listbox','String',{'Action log'}, ...
-    'Max',2,'Min',0,'Position',[20 420 550 50], ...
+    'Max',2,'Min',0,'Position',[20 365 550 45], ...
     'BackgroundColor','white','FontName','Consolas');
 
 ui.frameAxes = axes('Parent',hFig,'Units','pixels','Position',[610 80 470 570]);
@@ -117,6 +117,8 @@ end
         patternValue=get(ui.pattern,'Value');
         pattern='stripes';
         if patternValue == 2, pattern='checkerboard'; end
+        if patternValue == 3, pattern='allhigh'; end
+        if patternValue == 4, pattern='constant_high_test'; end
         try
             set(ui.statusText,'String',sprintf('PREP requested for %.6g s, every %d volume(s)...', ...
                 durationS,everyNthVolume));
@@ -252,6 +254,14 @@ end
         if previewValue == 2
             oneFrameMask=buildEffectivePreviewMask(t,p,l);
             previewLabel='effective 1 MHz sampled mask';
+        elseif strcmpi(photoStimVolumeController.pattern,'allhigh') || ...
+                strcmpi(photoStimVolumeController.pattern,'constant_high_test')
+            oneFrameMask=true(l,p);
+            if strcmpi(photoStimVolumeController.pattern,'constant_high_test')
+                previewLabel='TEST: constant high';
+            else
+                previewLabel='all high';
+            end
         elseif strcmpi(photoStimVolumeController.pattern,'checkerboard')
             [xx,yy]=meshgrid(0:(p-1),0:(l-1));
             oneFrameMask=mod(floor(xx/photoStimVolumeController.checkerSizePixels) + ...
@@ -382,7 +392,10 @@ end
         pixelSampleIndex=round(pixelCenters)+1;
         for lineIdx=1:l
             x=0:(p-1);
-            if strcmpi(photoStimVolumeController.pattern,'checkerboard')
+            if strcmpi(photoStimVolumeController.pattern,'allhigh') || ...
+                    strcmpi(photoStimVolumeController.pattern,'constant_high_test')
+                scanMask=true(1,p);
+            elseif strcmpi(photoStimVolumeController.pattern,'checkerboard')
                 scanMask=mod(floor(x/photoStimVolumeController.checkerSizePixels) + ...
                     floor((lineIdx-1)/photoStimVolumeController.checkerSizePixels),2)==0;
             else
@@ -431,7 +444,11 @@ end
 end
 
 function label=getPatternLabel(pattern)
-if strcmpi(pattern,'checkerboard')
+if strcmpi(pattern,'constant_high_test')
+    label='TEST: constant high';
+elseif strcmpi(pattern,'allhigh')
+    label='all high';
+elseif strcmpi(pattern,'checkerboard')
     label='checkerboard (100 px)';
 else
     label='stripes';

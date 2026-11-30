@@ -17,8 +17,8 @@ assert(timing.framesPerVolume >= 1 && timing.framesPerVolume == round(timing.fra
 assert(options.offGuardS >= 0 && options.offGuardS < timing.volumeDurationS, ...
     'offGuardS must be shorter than one volume.');
 pattern = lower(char(options.pattern));
-assert(ismember(pattern,{'stripes','checkerboard'}), ...
-    'pattern must be stripes or checkerboard.');
+assert(ismember(pattern,{'stripes','checkerboard','allhigh','constant_high_test'}), ...
+    'pattern must be stripes, checkerboard, allhigh, or constant_high_test.');
 assert(options.checkerSizePixels >= 1 && isfinite(options.checkerSizePixels), ...
     'checkerSizePixels must be positive.');
 
@@ -38,7 +38,9 @@ for frameIdx = 1:timing.framesPerVolume
         lineStart = frameStart + round((lineIdx-1) * lineSamples);
         if lineStart >= windowSamples, continue; end
         x = 0:(timing.pixelsPerLine-1);
-        if strcmp(pattern,'checkerboard')
+        if strcmp(pattern,'allhigh')
+            lineMask = true(1,timing.pixelsPerLine);
+        elseif strcmp(pattern,'checkerboard')
             lineMask = mod(floor(x/options.checkerSizePixels) + ...
                 floor((lineIdx-1)/options.checkerSizePixels),2) == 0;
         else
@@ -70,7 +72,13 @@ end
 % remaining volume is explicitly low. This matches the FastZ scheduling
 % model while keeping a guard before the next accepted trigger.
 scheduleVolumes = max(1,round(options.everyNthVolume));
-waveform = [oneVolumeWaveform; false(oneVolumeSamples*(scheduleVolumes-1),1)];
+if strcmp(pattern,'constant_high_test')
+    % Bench-only scope test. This intentionally ignores scanner blanking,
+    % line timing, and the normal low guard. Use only with laser/PMTs off.
+    waveform = true(windowSamples*scheduleVolumes,1);
+else
+    waveform = [oneVolumeWaveform; false(oneVolumeSamples*(scheduleVolumes-1),1)];
+end
 
 timing.offGuardS = options.offGuardS;
 timing.singleVolumeWindowDurationS = windowSamples / timing.sampleRateHz;

@@ -9,7 +9,7 @@ The current implementation includes:
 - A persistent volume counter that is reset before acquisition.
 - A per-ARM counter baseline so previous acquisitions do not terminate a new run.
 - Every-volume and every-other-volume schedules.
-- Stripes and 100-pixel checkerboard patterns.
+- Stripes, 100-pixel checkerboard, all-high pixel patterns, and a laser/PMT-off constant-high scope test mode.
 - Ideal and effective sampled-mask previews.
 - A software GUI and authenticated MATLAB UDP listener.
 
@@ -31,10 +31,11 @@ examples/                          Example MDF with the DAQ shutter disabled
 - The current tested hardware route:
   - frame source: `/PXI1Slot3/PXI_Trig1`
   - divider: `PXI1Slot4/ctr0`
+  - exported volume pulse: `/PXI1Slot4/Ctr0InternalOutput` routed to `/PXI1Slot4/PFI11`
   - counter monitor: `PXI1Slot4/ctr1`
   - photostimulation output: `PXI1Slot4/port0/line7`
 
-Verify these terminals against the local wiring before enabling hardware output.
+Verify these terminals and the physical PFI11 wiring against the local hardware before enabling output.
 
 ## Installation
 

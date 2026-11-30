@@ -36,6 +36,8 @@ classdef PhotoStimVolumeController < handle
         monitorCounterID = 1
         frameClockTerminal = '/PXI1Slot3/PXI_Trig1'
         counterOutput = '/PXI1Slot4/Ctr0InternalOutput'
+        volumePulseTerminal = '/PXI1Slot4/PFI11'
+        volumePulseRouteConnected = false
         lastError = ''
     end
     methods
@@ -71,9 +73,12 @@ classdef PhotoStimVolumeController < handle
             obj.timing.counterDevice = obj.counterDevice;
             obj.timing.counterID = obj.counterID;
             obj.timing.counterOutput = obj.counterOutput;
+            obj.timing.volumePulseTerminal = obj.volumePulseTerminal;
+            obj.timing.volumePulseRouteConnected = obj.volumePulseRouteConnected;
             obj.timing.outputChannel = [obj.outputDevice '/' obj.outputChannel];
             obj.timing.retriggerable = true;
             obj.createTasks();
+            obj.timing.volumePulseRouteConnected = obj.volumePulseRouteConnected;
             obj.prepared = true;
             obj.lastError = '';
             s = obj.status();
@@ -122,7 +127,9 @@ classdef PhotoStimVolumeController < handle
             s = struct('prepared',obj.prepared,'armed',obj.armed, ...
                 'sampleRateHz',obj.sampleRateHz,'sampleCount',numel(obj.waveform), ...
                 'outputChannel',[obj.outputDevice '/' obj.outputChannel], ...
-                'counterOutput',obj.counterOutput,'frameClockTerminal',obj.frameClockTerminal, ...
+                'counterOutput',obj.counterOutput,'volumePulseTerminal',obj.volumePulseTerminal, ...
+                'volumePulseRouteConnected',obj.volumePulseRouteConnected, ...
+                'frameClockTerminal',obj.frameClockTerminal, ...
                 'framesPerVolume',fieldOr(obj.timing,'framesPerVolume',NaN), ...
                 'volumeDurationS',fieldOr(obj.timing,'volumeDurationS',NaN), ...
                 'windowDurationS',fieldOr(obj.timing,'windowDurationS',NaN), ...
@@ -150,7 +157,8 @@ classdef PhotoStimVolumeController < handle
             else
                 s.generatedSamples=obj.lastGeneratedSamples;
             end
-            if isfinite(s.generatedSamples) && numel(obj.waveform)>0
+            if isnumeric(s.generatedSamples) && isscalar(s.generatedSamples) && ...
+                    isfinite(s.generatedSamples) && numel(obj.waveform)>0
                 s.generatedWaveformPlays=s.generatedSamples/numel(obj.waveform);
             else
                 s.generatedWaveformPlays=NaN;
@@ -209,6 +217,7 @@ classdef PhotoStimVolumeController < handle
             end
         end
         function stopVolumeCounter(obj)
+            obj.disconnectVolumePulseRoute();
             if ~isempty(obj.hDividerTask)
                 try obj.hDividerTask.abort(); catch, end
                 try obj.hDividerTask.control('DAQmx_Val_Task_Unreserve'); catch, end
@@ -246,6 +255,7 @@ classdef PhotoStimVolumeController < handle
             obj.hOutputTask=[];
             obj.outputTaskConfigured=false;
             obj.prepared=false; obj.armed=false;
+            obj.forceOutputLow();
         end
         function delete(obj)
             obj.stopStimTasks();
@@ -279,7 +289,16 @@ classdef PhotoStimVolumeController < handle
                 n = obj.hMonitorTask.readCounterDataScalar();
                 relativeCount=max(0,n-obj.armCountBaseline);
                 obj.lastVolumeTriggerCount = relativeCount;
-                if isfinite(relativeCount) && relativeCount >= obj.completionTriggerTarget
+                generated = NaN;
+                if obj.outputTaskConfigured && ~isempty(obj.hOutputTask)
+                    try generated=obj.hOutputTask.get('writeTotalSampPerChanGenerated'); catch, end
+                end
+                samplesComplete = isnumeric(generated) && isscalar(generated) && ...
+                    isfinite(generated) && ...
+                    generated >= obj.expectedWaveformPlays()*numel(obj.waveform);
+                triggerComplete = isnumeric(relativeCount) && isscalar(relativeCount) && ...
+                    isfinite(relativeCount) && relativeCount >= obj.completionTriggerTarget;
+                if triggerComplete && samplesComplete
                     obj.completed = true;
                     obj.stop();
                 end
@@ -350,6 +369,41 @@ classdef PhotoStimVolumeController < handle
                 obj.counterOutput=obj.frameClockTerminal;
             end
             obj.dividerPlanes=divideBy;
+            obj.connectVolumePulseRoute();
+        end
+        function connectVolumePulseRoute(obj)
+            if obj.volumePulseRouteConnected, return; end
+            daq = dabs.ni.daqmx.System();
+            daq.connectTerms(obj.counterOutput,obj.volumePulseTerminal, ...
+                'DAQmx_Val_DoNotInvertPolarity');
+            obj.volumePulseRouteConnected=true;
+        end
+        function disconnectVolumePulseRoute(obj)
+            if ~obj.volumePulseRouteConnected, return; end
+            try
+                daq = dabs.ni.daqmx.System();
+                daq.disconnectTerms(obj.counterOutput,obj.volumePulseTerminal);
+            catch ME
+                obj.lastError=ME.message;
+            end
+            obj.volumePulseRouteConnected=false;
+        end
+        function forceOutputLow(obj)
+            % Explicitly drive the stimulation line low before releasing it.
+            % The finite waveform already contains a low guard, but task abort
+            % or deletion alone is not a sufficient safe-state guarantee.
+            taskName='PhotoStim_VolumeDO_SafeLow';
+            try
+                taskMap=dabs.ni.daqmx.Task.getTaskMap();
+                if taskMap.isKey(taskName), delete(taskMap(taskName)); end
+                hLow=dabs.ni.daqmx.Task(taskName);
+                hLow.createDOChan(obj.outputDevice,obj.outputChannel);
+                hLow.writeDigitalData(uint8(0),inf,true);
+                delete(hLow);
+            catch ME
+                obj.lastError=ME.message;
+                try delete(hLow); catch, end
+            end
         end
     end
 end
