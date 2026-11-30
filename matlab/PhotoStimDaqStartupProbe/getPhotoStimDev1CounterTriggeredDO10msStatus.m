@@ -1,0 +1,4 @@
+function s=getPhotoStimDev1CounterTriggeredDO10msStatus()
+global photoStimDev1CounterTriggeredDO10ms
+s=photoStimDev1CounterTriggeredDO10ms.status();
+end

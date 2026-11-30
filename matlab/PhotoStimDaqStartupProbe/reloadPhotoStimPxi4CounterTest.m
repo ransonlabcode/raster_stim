@@ -1,0 +1,5 @@
+function ok=reloadPhotoStimPxi4CounterTest()
+clear PhotoStimDev1CounterTriggeredDO10msTest
+clear preparePhotoStimPxi4CounterTriggeredDO10msTest
+ok=true;
+end

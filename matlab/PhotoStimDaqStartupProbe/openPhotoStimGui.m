@@ -1,0 +1,453 @@
+function hFig = openPhotoStimGui(hSI)
+%OPENPHOTOSTIMGUI Control and inspect the software-first volume stimulator.
+% The GUI uses the existing PhotoStimVolumeController and does not create a
+% second DAQ task.  It is intended for laser/PMT-off commissioning.
+
+if nargin < 1 || isempty(hSI)
+    global hSI
+end
+assert(~isempty(hSI) && isa(hSI,'scanimage.SI'), ...
+    'A live ScanImage hSI handle is required.');
+
+old = findall(0,'Type','figure','Tag','PhotoStimVolumeGUI');
+if ~isempty(old)
+    figure(old(1));
+    hFig = old(1);
+    return
+end
+
+ui = struct();
+global photoStimVolumeController
+hFig = figure('Name','PhotoStimulation Volume Controller', ...
+    'Tag','PhotoStimVolumeGUI','NumberTitle','off','MenuBar','none', ...
+    'ToolBar','figure','HandleVisibility','callback', ...
+    'Position',[80 80 1120 720], 'CloseRequestFcn',@closeGui);
+
+% Controls and action history.
+uicontrol(hFig,'Style','text','String','Stimulation duration (s)', ...
+    'HorizontalAlignment','left','Position',[20 675 150 22]);
+ui.duration = uicontrol(hFig,'Style','edit','String','0.500', ...
+    'BackgroundColor','white','Position',[175 674 90 25]);
+uicontrol(hFig,'Style','text','String','Stimulation schedule', ...
+    'HorizontalAlignment','left','Position',[20 638 150 22]);
+ui.schedule = uicontrol(hFig,'Style','popupmenu', ...
+    'String',{'Every volume','Every other volume'},'Value',1, ...
+    'Tag','PhotoStimGuiSchedule','BackgroundColor','white','Position',[175 637 125 25]);
+uicontrol(hFig,'Style','text','String','Spatial pattern', ...
+    'HorizontalAlignment','left','Position',[20 604 150 22]);
+ui.pattern = uicontrol(hFig,'Style','popupmenu', ...
+    'String',{'Stripes','Checkerboard (100 px)'},'Value',1, ...
+    'Tag','PhotoStimGuiPattern','BackgroundColor','white','Position',[175 603 170 25]);
+ui.resetCounter = uicontrol(hFig,'Style','pushbutton','String','RESET COUNTER', ...
+    'Tag','PhotoStimGuiResetCounter','Position',[320 634 130 30], ...
+    'Callback',@resetCounterCallback);
+ui.prep = uicontrol(hFig,'Style','pushbutton','String','PREP', ...
+    'Tag','PhotoStimGuiPrep','Position',[320 672 90 30],'Callback',@prepCallback);
+ui.arm = uicontrol(hFig,'Style','pushbutton','String','ARM', ...
+    'Tag','PhotoStimGuiArm','Position',[420 672 90 30],'Callback',@armCallback);
+ui.stop = uicontrol(hFig,'Style','pushbutton','String','STOP', ...
+    'Tag','PhotoStimGuiStop','Position',[520 672 90 30],'Callback',@stopCallback);
+ui.statusText = uicontrol(hFig,'Style','text','String','Not prepared', ...
+    'HorizontalAlignment','left','Position',[620 672 470 28]);
+
+ui.infoPanel = uipanel(hFig,'Title','Status','Units','pixels', ...
+    'Position',[20 475 550 145], ...
+    'BackgroundColor','white');
+infoCount = 18;
+ui.infoLabels = gobjects(infoCount,1);
+for k=1:infoCount
+    col = 1 + (k > 8);
+    row = mod(k-1,9);
+    x = 8 + (col-1)*270;
+    y = 116 - row*13;
+    ui.infoLabels(k) = uicontrol(ui.infoPanel,'Style','text','Units','pixels', ...
+        'String','','HorizontalAlignment','left','FontName','Consolas', ...
+        'FontSize',8,'BackgroundColor','white', ...
+        'Position',[x y 265 14]);
+end
+ui.log = uicontrol(hFig,'Style','listbox','String',{'Action log'}, ...
+    'Max',2,'Min',0,'Position',[20 420 550 50], ...
+    'BackgroundColor','white','FontName','Consolas');
+
+ui.frameAxes = axes('Parent',hFig,'Units','pixels','Position',[610 80 470 570]);
+uicontrol(hFig,'Style','text','String','Frame preview', ...
+    'HorizontalAlignment','left','Position',[610 625 135 22]);
+ui.previewMode = uicontrol(hFig,'Style','popupmenu', ...
+    'String',{'Ideal spatial mask','Effective 1 MHz sampled mask'},'Value',1, ...
+    'Tag','PhotoStimGuiPreviewMode','BackgroundColor','white','Position',[745 623 235 25], ...
+    'Callback',@previewModeCallback);
+title(ui.frameAxes,'Requested frame content');
+xlabel(ui.frameAxes,'pixel'); ylabel(ui.frameAxes,'line');
+ui.frameImage = imagesc(ui.frameAxes,false(512,512));
+colormap(ui.frameAxes,[0 0 0; 1 0.7 0]);
+axis(ui.frameAxes,'image');
+
+ui.waveAxes = axes('Parent',hFig,'Units','pixels','Position',[20 80 550 330]);
+title(ui.waveAxes,'Generated TTL preview');
+xlabel(ui.waveAxes,'time (ms)'); ylabel(ui.waveAxes,'TTL');
+ui.waveLine = plot(ui.waveAxes,NaN,NaN,'LineWidth',1);
+ui.frameMarkers = [];
+ui.guardMarker = [];
+ui.volumeMarker = [];
+ylim(ui.waveAxes,[-0.1 1.1]); grid(ui.waveAxes,'on');
+
+ui.timer = timer('ExecutionMode','fixedSpacing','Period',0.1, ...
+    'BusyMode','drop','TimerFcn',@refreshStatus);
+lastPlaneCheck = -Inf;
+lastLoggedCompletionCount = NaN;
+guidata(hFig,ui);
+start(ui.timer);
+refreshStatus();
+if ~isempty(photoStimVolumeController) && ...
+        ~isempty(photoStimVolumeController.waveform) && ...
+        isfield(photoStimVolumeController.timing,'framesPerVolume')
+    updatePreview(photoStimVolumeController.status());
+end
+
+    function prepCallback(~,~)
+        ui=guidata(hFig);
+        durationS=str2double(get(ui.duration,'String'));
+        if ~isfinite(durationS) || durationS <= 0
+            set(ui.statusText,'String','Invalid duration');
+            return
+        end
+        scheduleValue=get(ui.schedule,'Value');
+        everyNthVolume=1;
+        if scheduleValue == 2, everyNthVolume=2; end
+        patternValue=get(ui.pattern,'Value');
+        pattern='stripes';
+        if patternValue == 2, pattern='checkerboard'; end
+        try
+            set(ui.statusText,'String',sprintf('PREP requested for %.6g s, every %d volume(s)...', ...
+                durationS,everyNthVolume));
+            drawnow;
+            addLog(sprintf('%s  PREP button pressed (%s, %s)', ...
+                datestr(now,'HH:MM:SS.FFF'),getScheduleLabel(everyNthVolume), ...
+                getPatternLabel(pattern)));
+            s=photoStimPrep(durationS,struct('everyNthVolume',everyNthVolume, ...
+                'pattern',pattern,'checkerSizePixels',100));
+            updatePreview(s);
+            addLog(sprintf('%s  PREP requested: %.6g s -> %d volumes, every %d, %s', ...
+                datestr(now,'HH:MM:SS.FFF'),durationS,s.requestedVolumes,everyNthVolume, ...
+                getPatternLabel(pattern)));
+        catch ME
+            addLog(['PREP ERROR: ' ME.message]);
+            set(ui.statusText,'String',['PREP error: ' ME.message]);
+        end
+    end
+
+    function resetCounterCallback(~,~)
+        ui=guidata(hFig);
+        try
+            set(ui.statusText,'String','Resetting volume counter before acquisition...');
+            drawnow;
+            s=photoStimResetVolumeCounter(hSI);
+            addLog(sprintf('%s  VOLUME COUNTER RESET (%d planes)', ...
+                datestr(now,'HH:MM:SS.FFF'),s.detectedPlanes));
+            updateStatusFields(s);
+        catch ME
+            addLog(['COUNTER RESET ERROR: ' ME.message]);
+            set(ui.statusText,'String',['Counter reset error: ' ME.message]);
+        end
+    end
+
+    function armCallback(~,~)
+        ui=guidata(hFig);
+        try
+            s=photoStimArm();
+            addLog(sprintf('%s  ARM requested',datestr(now,'HH:MM:SS.FFF')));
+            updateStatusFields(s);
+        catch ME
+            addLog(['ARM ERROR: ' ME.message]);
+            set(ui.statusText,'String',['ARM error: ' ME.message]);
+        end
+    end
+
+    function stopCallback(~,~)
+        ui=guidata(hFig);
+        try
+            s=photoStimStop();
+            addLog(sprintf('%s  STOP requested',datestr(now,'HH:MM:SS.FFF')));
+            updateStatusFields(s);
+        catch ME
+            addLog(['STOP ERROR: ' ME.message]);
+            set(ui.statusText,'String',['STOP error: ' ME.message]);
+        end
+    end
+
+    function refreshStatus(varargin)
+        if ~ishandle(hFig), return, end
+        ui=guidata(hFig);
+        try
+            if now*86400-lastPlaneCheck >= 1
+                lastPlaneCheck=now*86400;
+                if ~isempty(photoStimVolumeController)
+                    [changed,syncStatus]=photoStimVolumeController.syncDividerIfIdle();
+                    if changed
+                        addLog(sprintf('%s  Divider updated to %d planes', ...
+                            datestr(now,'HH:MM:SS.FFF'),syncStatus.detectedPlanes));
+                        updatePreview(syncStatus);
+                    end
+                end
+            end
+            s=photoStimStatus();
+            updateStatusFields(s);
+            if isfield(s,'completed') && s.completed && ...
+                    (~isfinite(lastLoggedCompletionCount) || ...
+                    s.volumeTriggerCount ~= lastLoggedCompletionCount)
+                addLog(sprintf('%s  COMPLETE: %d volume triggers', ...
+                    datestr(now,'HH:MM:SS.FFF'),s.volumeTriggerCount));
+                lastLoggedCompletionCount=s.volumeTriggerCount;
+            end
+        catch ME
+            set(ui.statusText,'String',['Status error: ' ME.message]);
+        end
+    end
+
+    function updateStatusFields(s)
+        ui=guidata(hFig);
+        state=sprintf('prepared=%d  armed=%d  volumeCount=%s  target=%s', ...
+            logicalValue(s,'prepared'),logicalValue(s,'armed'), ...
+            valueText(s,'volumeCount'),valueText(s,'requestedVolumes'));
+        set(ui.statusText,'String',state);
+        info={sprintf('prepared: %d',logicalValue(s,'prepared')), ...
+            sprintf('armed: %d',logicalValue(s,'armed')), ...
+            sprintf('detectedPlanes: %s',valueText(s,'detectedPlanes')), ...
+            sprintf('divider: %s',valueText(s,'divideBy')), ...
+            sprintf('counterRunning: %s',valueText(s,'counterRunning')), ...
+            sprintf('counterStartLeadMs: %s',valueText(s,'counterStartLeadMs')), ...
+            sprintf('stimDurationS: %s',valueText(s,'stimDurationS')), ...
+            sprintf('requestedVolumes: %s',valueText(s,'requestedVolumes')), ...
+            sprintf('completionTriggerTarget: %s',valueText(s,'completionTriggerTarget')), ...
+            sprintf('volumeTriggerCount: %s',valueText(s,'volumeTriggerCount')), ...
+            sprintf('volumeCount: %s',valueText(s,'volumeCount')), ...
+            sprintf('expectedWaveformPlays: %s',valueText(s,'expectedWaveformPlays')), ...
+            sprintf('expectedSamples: %s',valueText(s,'expectedSamples')), ...
+            sprintf('waveformSamples: %s',valueText(s,'sampleCount')), ...
+            sprintf('generatedSamples: %s',valueText(s,'generatedSamples')), ...
+            sprintf('generatedWaveformPlays: %s',valueText(s,'generatedWaveformPlays')), ...
+            sprintf('completed: %d',logicalValue(s,'completed')), ...
+            sprintf('lastError: %s',valueText(s,'lastError'))};
+        for k=1:numel(ui.infoLabels)
+            if k <= numel(info)
+                set(ui.infoLabels(k),'String',info{k});
+            else
+                set(ui.infoLabels(k),'String','');
+            end
+        end
+    end
+
+    function previewModeCallback(~,~)
+        s=photoStimStatus();
+        updatePreview(s);
+    end
+
+    function updatePreview(s)
+        ui=guidata(hFig);
+        if isempty(photoStimVolumeController), return, end
+        t=photoStimVolumeController.timing;
+        p=t.pixelsPerLine; l=t.linesPerFrame;
+        f=max(1,round(t.framesPerVolume));
+        previewValue=get(ui.previewMode,'Value');
+        if previewValue == 2
+            oneFrameMask=buildEffectivePreviewMask(t,p,l);
+            previewLabel='effective 1 MHz sampled mask';
+        elseif strcmpi(photoStimVolumeController.pattern,'checkerboard')
+            [xx,yy]=meshgrid(0:(p-1),0:(l-1));
+            oneFrameMask=mod(floor(xx/photoStimVolumeController.checkerSizePixels) + ...
+                floor(yy/photoStimVolumeController.checkerSizePixels),2)==0;
+            previewLabel='ideal checkerboard (100 px)';
+        else
+            lineState=mod(floor((0:l-1)'/photoStimVolumeController.lineBlockSize),2)==0;
+            oneFrameMask=repmat(lineState,1,p);
+            previewLabel='ideal stripes';
+        end
+        panel=[610 80 470 535];
+        panelAspect=panel(3)/panel(4);
+        candidates=1:f;
+        candidateRows=ceil(f./candidates);
+        valid=candidates./candidateRows <= panelAspect;
+        if any(valid)
+            nCols=max(candidates(valid));
+        else
+            nCols=1;
+        end
+        nRows=ceil(f/nCols);
+        tileGap=16;
+        montageHeight=nRows*l+(nRows+1)*tileGap;
+        montageWidth=nCols*p+(nCols+1)*tileGap;
+        % Use an explicit gap value rather than NaN transparency. MATLAB can
+        % transiently render transparent image CData as a blank axes during
+        % timer/task redraws.
+        montage=-ones(montageHeight,montageWidth);
+        if isfield(ui,'frameLabels') && ~isempty(ui.frameLabels)
+            oldLabels=ui.frameLabels(isgraphics(ui.frameLabels));
+            if ~isempty(oldLabels), delete(oldLabels); end
+        end
+        needNewAxes=~isfield(ui,'frameAxes') || numel(ui.frameAxes)~=1 || ...
+            ~isgraphics(ui.frameAxes) || ~isfield(ui,'frameImage') || ...
+            ~isgraphics(ui.frameImage);
+        if needNewAxes
+            oldAxes=[];
+            if isfield(ui,'frameAxes')
+                oldAxes=ui.frameAxes(isgraphics(ui.frameAxes));
+            end
+            if ~isempty(oldAxes), delete(oldAxes); end
+            ui.frameAxes=axes('Parent',hFig,'Units','pixels','Position',panel, ...
+                'Color',[0.88 0.88 0.88]);
+            ui.frameImage=imagesc(ui.frameAxes,montage);
+        else
+            set(ui.frameAxes,'Position',panel,'Color',[0.88 0.88 0.88]);
+        end
+        ui.frameLabels=gobjects(f,1);
+        for frameIdx=1:f
+            col=mod(frameIdx-1,nCols);
+            row=floor((frameIdx-1)/nCols);
+            x0=tileGap+col*(p+tileGap)+1;
+            y0=tileGap+row*(l+tileGap)+1;
+            montage(y0:y0+l-1,x0:x0+p-1)=oneFrameMask;
+            ui.frameLabels(frameIdx)=text(ui.frameAxes,x0+p/2,max(1,y0-5), ...
+                sprintf('Frame %d',frameIdx),'HorizontalAlignment','center', ...
+                'FontWeight','bold','Color','black');
+        end
+        set(ui.frameImage,'CData',montage,'AlphaData',1);
+        axis(ui.frameAxes,'image');
+        axis(ui.frameAxes,'off');
+        caxis(ui.frameAxes,[-1 1]);
+        colormap(ui.frameAxes,[0.82 0.82 0.82; 0 0 0; 1 0.7 0]);
+        title(ui.frameAxes,sprintf('Full volume pattern: %s, %d frames', ...
+            previewLabel,f));
+        w=photoStimVolumeController.waveform;
+        sampleRate=photoStimVolumeController.sampleRateHz;
+        volumeSamples=max(1,round(t.volumeDurationS*sampleRate));
+        scheduleVolumes=max(1,round(photoStimVolumeController.everyNthVolume));
+        oneVolumeWave=false(volumeSamples,1);
+        copySamples=min(numel(w),volumeSamples);
+        oneVolumeWave(1:copySamples)=w(1:copySamples);
+        displayWaveform=[oneVolumeWave; false(volumeSamples*(scheduleVolumes-1),1)];
+        n=numel(displayWaveform);
+        tt=(0:n-1)'/sampleRate*1000;
+        set(ui.waveLine,'XData',tt,'YData',double(displayWaveform));
+        for h={ui.frameMarkers,ui.guardMarker,ui.volumeMarker}
+            if ~isempty(h{1}), try delete(h{1}); catch, end, end
+        end
+        volumeMs=t.volumeDurationS*1000;
+        totalMs=scheduleVolumes*volumeMs;
+        frameMs=t.framePeriodS*1000;
+        hold(ui.waveAxes,'on');
+        internalFrameStarts=frameMs:frameMs:(totalMs-frameMs/2);
+        if isempty(internalFrameStarts)
+            ui.frameMarkers=[];
+        else
+            x=repmat(internalFrameStarts,2,1);
+            y=repmat([-0.1;1.1],1,numel(internalFrameStarts));
+            ui.frameMarkers=plot(ui.waveAxes,x,y,'Color',[0.35 0.35 0.35], ...
+                'LineStyle','--','LineWidth',0.8);
+        end
+        if isfield(t,'singleVolumeWindowDurationS')
+            windowMs=t.singleVolumeWindowDurationS*1000;
+        else
+            windowMs=min(numel(w),volumeSamples)/sampleRate*1000;
+        end
+        ui.guardMarker=plot(ui.waveAxes,[windowMs windowMs],[-0.1 1.1], ...
+            'Color',[0.9 0.55 0.05],'LineStyle',':','LineWidth',1.3);
+        volumeStarts=volumeMs:volumeMs:(totalMs-volumeMs/2);
+        xv=repmat(volumeStarts,2,1);
+        yv=repmat([-0.1;1.1],1,numel(volumeStarts));
+        ui.volumeMarker=plot(ui.waveAxes,xv,yv, ...
+            'Color',[0.85 0.1 0.1],'LineStyle','-','LineWidth',1.5);
+        uistack(ui.waveLine,'top');
+        xlim(ui.waveAxes,[0 totalMs]);
+        title(ui.waveAxes,sprintf('Full %d-volume schedule (%.3f ms/volume; %.3f ms frame)', ...
+            scheduleVolumes,volumeMs,frameMs));
+        hold(ui.waveAxes,'off');
+        guidata(hFig,ui);
+        drawnow;
+    end
+
+    function mask=buildEffectivePreviewMask(t,p,l)
+        % Reconstruct the physically representable pixel mask from the
+        % actual 1 MHz TTL samples used by the waveform builder.
+        mask=false(l,p);
+        if ~isfield(t,'binCounts') || isempty(t.binCounts), return, end
+        bins=t.binCounts(:);
+        wave=photoStimVolumeController.waveform(:);
+        sr=photoStimVolumeController.sampleRateHz;
+        lineSamples=t.linePeriodS*sr;
+        lineSpan=max(0,round(lineSamples));
+        pixelEdges=asin(linspace(-t.fillFractionSpatial,t.fillFractionSpatial,p+1)) / ...
+            (2*pi*t.scannerFrequencyHz) * sr;
+        pixelEdges=pixelEdges-pixelEdges(1);
+        pixelCenters=0.5*(pixelEdges(1:end-1)+pixelEdges(2:end));
+        pixelSampleIndex=round(pixelCenters)+1;
+        for lineIdx=1:l
+            x=0:(p-1);
+            if strcmpi(photoStimVolumeController.pattern,'checkerboard')
+                scanMask=mod(floor(x/photoStimVolumeController.checkerSizePixels) + ...
+                    floor((lineIdx-1)/photoStimVolumeController.checkerSizePixels),2)==0;
+            else
+                lineHigh=mod(floor((lineIdx-1)/photoStimVolumeController.lineBlockSize),2)==0;
+                scanMask=repmat(lineHigh,1,p);
+            end
+            reverseLine=t.bidirectional && mod(lineIdx,2)==0;
+            if reverseLine, scanMask=fliplr(scanMask); end
+            activeTTL=repelem(scanMask(:),bins);
+            preBlank=floor((lineSpan-numel(activeTTL))/2);
+            frameStart=round((lineIdx-1)*lineSamples);
+            first=frameStart+preBlank+1;
+            valid= pixelSampleIndex >= 1 & pixelSampleIndex <= numel(activeTTL);
+            sampled=false(1,p);
+            sampled(valid)=activeTTL(pixelSampleIndex(valid));
+            if reverseLine
+                sampled=fliplr(sampled);
+            end
+            mask(lineIdx,:)=sampled;
+        end
+    end
+
+    function addLog(line)
+        if ~ishandle(hFig), return, end
+        ui=guidata(hFig);
+        old=get(ui.log,'String');
+        if ischar(old), old={old}; end
+        old=[{line};old(:)];
+        set(ui.log,'String',old(1:min(4,numel(old))),'Value',1);
+    end
+
+    function closeGui(~,~)
+        ui=guidata(hFig);
+        try stop(ui.timer); catch, end
+        try delete(ui.timer); catch, end
+        delete(hFig);
+    end
+end
+
+function label=getScheduleLabel(everyNthVolume)
+if everyNthVolume == 2
+    label='every other volume';
+else
+    label='every volume';
+end
+end
+
+function label=getPatternLabel(pattern)
+if strcmpi(pattern,'checkerboard')
+    label='checkerboard (100 px)';
+else
+    label='stripes';
+end
+end
+
+function x=logicalValue(s,name)
+if isfield(s,name), x=double(logical(s.(name))); else, x=0; end
+end
+
+function x=valueText(s,name)
+if ~isfield(s,name) || isempty(s.(name)), x='NaN'; return, end
+v=s.(name);
+if isnumeric(v) && isscalar(v)
+    if isnan(v), x='NaN'; else, x=num2str(v,'%.6g'); end
+elseif ischar(v), x=v;
+else, x='[value]';
+end
+end

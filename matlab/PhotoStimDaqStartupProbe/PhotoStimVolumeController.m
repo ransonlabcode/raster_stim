@@ -1,0 +1,359 @@
+classdef PhotoStimVolumeController < handle
+    %PHOTOSTIMVOLUMECONTROLLER Prepared/retriggered PXI4 volume stimulation.
+    properties (SetAccess=private)
+        hSI
+        hDividerTask = []
+        hOutputTask = []
+        hMonitorTask = []
+        outputTaskConfigured = false
+        completionTimer = []
+        waveform = logical.empty(0,1)
+        timing = struct()
+        prepared = false
+        armed = false
+        sampleRateHz = 1e6
+        offGuardS = 0.010
+        lineBlockSize = 10
+        pattern = 'stripes'
+        checkerSizePixels = 100
+        everyNthVolume = 1
+        stimDurationS = NaN
+        requestedVolumes = NaN
+        completionTriggerTarget = NaN
+        completed = false
+        lastVolumeTriggerCount = NaN
+        armCountBaseline = 0
+        lastGeneratedSamples = NaN
+        lastDividerSyncTime = 0
+        dividerPlanes = NaN
+        dividerRunning = false
+        volumeCountRunning = false
+        counterStartLeadS = 0.005
+        outputDevice = 'PXI1Slot4'
+        outputChannel = 'port0/line7'
+        counterDevice = 'PXI1Slot4'
+        counterID = 0
+        monitorCounterID = 1
+        frameClockTerminal = '/PXI1Slot3/PXI_Trig1'
+        counterOutput = '/PXI1Slot4/Ctr0InternalOutput'
+        lastError = ''
+    end
+    methods
+        function obj = PhotoStimVolumeController(hSI)
+            obj.hSI = hSI;
+        end
+        function s = prep(obj, options)
+            if nargin < 2 || isempty(options), options = struct(); end
+            obj.stopStimTasks();
+            assert(isfield(options,'stimDurationS') && isfinite(options.stimDurationS) && ...
+                options.stimDurationS > 0, ...
+                'prep requires a positive stimDurationS in seconds.');
+            obj.stimDurationS = options.stimDurationS;
+            obj.completed = false;
+            obj.lastVolumeTriggerCount = 0;
+            obj.lastGeneratedSamples = 0;
+            if isfield(options,'sampleRateHz'), obj.sampleRateHz = options.sampleRateHz; end
+            if isfield(options,'offGuardS'), obj.offGuardS = options.offGuardS; end
+            if isfield(options,'lineBlockSize'), obj.lineBlockSize = options.lineBlockSize; end
+            if isfield(options,'everyNthVolume'), obj.everyNthVolume = options.everyNthVolume; end
+            if isfield(options,'pattern'), obj.pattern = lower(char(options.pattern)); end
+            if isfield(options,'checkerSizePixels'), obj.checkerSizePixels = options.checkerSizePixels; end
+            buildOptions = struct('sampleRateHz',obj.sampleRateHz, ...
+                'offGuardS',obj.offGuardS,'lineBlockSize',obj.lineBlockSize, ...
+                'everyNthVolume',obj.everyNthVolume,'pattern',obj.pattern, ...
+                'checkerSizePixels',obj.checkerSizePixels);
+            [obj.waveform,obj.timing] = buildPhotoStimPlaceholderVolumeTTL(obj.hSI,buildOptions);
+            obj.requestedVolumes = max(1,ceil(obj.stimDurationS / obj.timing.volumeDurationS));
+            obj.completionTriggerTarget = obj.requestedVolumes * max(1,round(obj.everyNthVolume));
+            obj.lastDividerSyncTime = now;
+            obj.timing.stimDurationS = obj.stimDurationS;
+            obj.timing.requestedVolumes = obj.requestedVolumes;
+            obj.timing.counterDevice = obj.counterDevice;
+            obj.timing.counterID = obj.counterID;
+            obj.timing.counterOutput = obj.counterOutput;
+            obj.timing.outputChannel = [obj.outputDevice '/' obj.outputChannel];
+            obj.timing.retriggerable = true;
+            obj.createTasks();
+            obj.prepared = true;
+            obj.lastError = '';
+            s = obj.status();
+        end
+        function arm(obj)
+            assert(obj.prepared, 'Photostimulation must be prepared before ARM.');
+            assert(~obj.armed, 'Photostimulation is already armed.');
+            try
+                if ~obj.dividerRunning
+                    assert(strcmpi(obj.hSI.acqState,'idle'), ...
+                        'The volume counter must be reset/started before acquisition.');
+                    obj.startVolumeCounter();
+                elseif ~obj.volumeCountRunning
+                    assert(strcmpi(obj.hSI.acqState,'idle'), ...
+                        'The volume counter monitor must be started before acquisition.');
+                    obj.hMonitorTask.start();
+                    obj.volumeCountRunning=true;
+                end
+                try
+                    obj.armCountBaseline=obj.hMonitorTask.readCounterDataScalar();
+                catch
+                    obj.armCountBaseline=0;
+                end
+                % The counter is intentionally independent of stimulation.
+                % It must already be running before the first frame trigger.
+                % The persistent monitor was started by RESET COUNTER. Do
+                % not start an already-running counter task a second time.
+                if ~isempty(obj.hMonitorTask) && ~obj.volumeCountRunning
+                    obj.hMonitorTask.start();
+                    obj.volumeCountRunning=true;
+                end
+                obj.hOutputTask.start();
+                obj.completionTimer = timer('ExecutionMode','fixedSpacing', ...
+                    'Period',0.01,'BusyMode','drop', ...
+                    'TimerFcn',@(~,~)obj.checkCompletion());
+                start(obj.completionTimer);
+                obj.armed = true;
+                obj.lastError = '';
+            catch ME
+                obj.lastError = ME.message;
+                obj.stop();
+                rethrow(ME);
+            end
+        end
+        function s = status(obj)
+            s = struct('prepared',obj.prepared,'armed',obj.armed, ...
+                'sampleRateHz',obj.sampleRateHz,'sampleCount',numel(obj.waveform), ...
+                'outputChannel',[obj.outputDevice '/' obj.outputChannel], ...
+                'counterOutput',obj.counterOutput,'frameClockTerminal',obj.frameClockTerminal, ...
+                'framesPerVolume',fieldOr(obj.timing,'framesPerVolume',NaN), ...
+                'volumeDurationS',fieldOr(obj.timing,'volumeDurationS',NaN), ...
+                'windowDurationS',fieldOr(obj.timing,'windowDurationS',NaN), ...
+                'offGuardS',obj.offGuardS,'everyNthVolume',obj.everyNthVolume, ...
+                'stimDurationS',obj.stimDurationS,'requestedVolumes',obj.requestedVolumes, ...
+                'expectedWaveformPlays',obj.expectedWaveformPlays(), ...
+                'expectedSamples',obj.expectedWaveformPlays()*numel(obj.waveform), ...
+                'completionTriggerTarget',obj.completionTriggerTarget, ...
+                'completed',obj.completed, ...
+                'divideBy',fieldOr(obj.timing,'divideBy',NaN), ...
+                'detectedPlanes',fieldOr(obj.timing,'framesPerVolume',NaN), ...
+                'dividerPlanes',obj.dividerPlanes,'counterRunning',obj.dividerRunning, ...
+                'volumeCountRunning',obj.volumeCountRunning, ...
+                'counterStartLeadMs',1000*obj.counterStartLeadS, ...
+                'lineBlockSize',obj.lineBlockSize,'lastError',obj.lastError);
+            s.pattern=obj.pattern;
+            s.checkerSizePixels=obj.checkerSizePixels;
+            if obj.outputTaskConfigured && obj.armed && ~isempty(obj.hOutputTask)
+                try
+                    s.generatedSamples=obj.hOutputTask.get('writeTotalSampPerChanGenerated');
+                    obj.lastGeneratedSamples=s.generatedSamples;
+                catch
+                    s.generatedSamples=obj.lastGeneratedSamples;
+                end
+            else
+                s.generatedSamples=obj.lastGeneratedSamples;
+            end
+            if isfinite(s.generatedSamples) && numel(obj.waveform)>0
+                s.generatedWaveformPlays=s.generatedSamples/numel(obj.waveform);
+            else
+                s.generatedWaveformPlays=NaN;
+            end
+            try s.outputTaskDone=obj.hOutputTask.isTaskDone(); catch, s.outputTaskDone=false; end
+            try
+                s.volumeCount=obj.hMonitorTask.readCounterDataScalar();
+                s.volumeTriggerCount=max(0,s.volumeCount-obj.armCountBaseline);
+            catch
+                s.volumeCount=NaN;
+                s.volumeTriggerCount=obj.lastVolumeTriggerCount;
+            end
+        end
+        function stop(obj)
+            obj.stopStimTasks();
+        end
+        function n = expectedWaveformPlays(obj)
+            if ~isfinite(obj.requestedVolumes) || obj.requestedVolumes <= 0
+                n=NaN;
+            else
+                n=ceil(obj.requestedVolumes/max(1,round(obj.everyNthVolume)));
+            end
+        end
+        function resetVolumeCounter(obj)
+            assert(strcmpi(obj.hSI.acqState,'idle'), ...
+                'Reset the volume counter before starting acquisition.');
+            assert(~obj.armed,'Stop stimulation before resetting the volume counter.');
+            currentPlanes=obj.hSI.hStackManager.numFramesPerVolumeWithFlyback;
+            if isempty(obj.timing) || ~isstruct(obj.timing) || ...
+                    ~isfield(obj.timing,'framesPerVolume')
+                obj.timing=capturePhotoStimVolumeTiming(obj.hSI,obj.sampleRateHz);
+                obj.timing.divideBy=currentPlanes;
+            elseif obj.timing.framesPerVolume ~= currentPlanes
+                obj.timing=capturePhotoStimVolumeTiming(obj.hSI,obj.sampleRateHz);
+                obj.timing.divideBy=currentPlanes;
+            end
+            obj.stopVolumeCounter();
+            obj.configureDividerTask();
+            obj.configureVolumeCountTask();
+            obj.startVolumeCounter();
+            obj.lastError='';
+        end
+        function startVolumeCounter(obj)
+            if isempty(obj.hDividerTask), obj.configureDividerTask(); end
+            if ~isempty(obj.hMonitorTask) && ~obj.volumeCountRunning
+                obj.hMonitorTask.start();
+                obj.volumeCountRunning=true;
+            end
+            % Give the monitor a deterministic lead before enabling the
+            % divider source. This prevents the first divided pulse from
+            % arriving before ctr1 is listening.
+            if ~obj.dividerRunning
+                if obj.counterStartLeadS > 0, pause(obj.counterStartLeadS); end
+                if ~isempty(obj.hDividerTask), obj.hDividerTask.start(); end
+                obj.dividerRunning=true;
+            end
+        end
+        function stopVolumeCounter(obj)
+            if ~isempty(obj.hDividerTask)
+                try obj.hDividerTask.abort(); catch, end
+                try obj.hDividerTask.control('DAQmx_Val_Task_Unreserve'); catch, end
+                try delete(obj.hDividerTask); catch, end
+            end
+            obj.hDividerTask=[];
+            obj.dividerRunning=false;
+            if ~isempty(obj.hMonitorTask)
+                try obj.hMonitorTask.abort(); catch, end
+                try obj.hMonitorTask.control('DAQmx_Val_Task_Unreserve'); catch, end
+                try delete(obj.hMonitorTask); catch, end
+            end
+            obj.hMonitorTask=[];
+            obj.volumeCountRunning=false;
+            obj.dividerPlanes=NaN;
+        end
+        function stopStimTasks(obj)
+            if ~isempty(obj.completionTimer)
+                try stop(obj.completionTimer); catch, end
+                try delete(obj.completionTimer); catch, end
+            end
+            obj.completionTimer=[];
+            for h = {obj.hOutputTask}
+                if ~isempty(h{1})
+                    if obj.outputTaskConfigured && obj.armed
+                        try obj.lastGeneratedSamples=h{1}.get('writeTotalSampPerChanGenerated'); catch, end
+                    end
+                    try h{1}.abort(); catch, end
+                    try h{1}.control('DAQmx_Val_Task_Unreserve'); catch, end
+                    try delete(h{1}); catch, end
+                end
+            end
+            % The volume monitor intentionally survives PREP/ARM/STOP.
+            % It is owned by stopVolumeCounter/delete.
+            obj.hOutputTask=[];
+            obj.outputTaskConfigured=false;
+            obj.prepared=false; obj.armed=false;
+        end
+        function delete(obj)
+            obj.stopStimTasks();
+            obj.stopVolumeCounter();
+        end
+        function [changed,s] = syncDividerIfIdle(obj)
+            changed=false;
+            s=obj.status();
+            if isempty(obj.hSI) || obj.armed, return, end
+            if ~strcmpi(obj.hSI.acqState,'idle'), return, end
+            currentPlanes=obj.hSI.hStackManager.numFramesPerVolumeWithFlyback;
+            configuredPlanes=fieldOr(obj.timing,'framesPerVolume',NaN);
+            if isequal(currentPlanes,configuredPlanes) && ...
+                    (~obj.dividerRunning || obj.dividerPlanes==currentPlanes), return, end
+            if ~obj.prepared
+                obj.resetVolumeCounter();
+                s=obj.status();
+                changed=true;
+                return
+            end
+            options=struct('stimDurationS',obj.stimDurationS, ...
+                'sampleRateHz',obj.sampleRateHz,'offGuardS',obj.offGuardS, ...
+                'lineBlockSize',obj.lineBlockSize,'everyNthVolume',obj.everyNthVolume, ...
+                'pattern',obj.pattern,'checkerSizePixels',obj.checkerSizePixels);
+            s=obj.prep(options);
+            changed=true;
+        end
+        function checkCompletion(obj)
+            if ~obj.armed || isempty(obj.hMonitorTask), return; end
+            try
+                n = obj.hMonitorTask.readCounterDataScalar();
+                relativeCount=max(0,n-obj.armCountBaseline);
+                obj.lastVolumeTriggerCount = relativeCount;
+                if isfinite(relativeCount) && relativeCount >= obj.completionTriggerTarget
+                    obj.completed = true;
+                    obj.stop();
+                end
+            catch ME
+                obj.lastError = ME.message;
+                obj.stop();
+            end
+        end
+    end
+    methods (Access=private)
+        function createTasks(obj)
+            taskMap = dabs.ni.daqmx.Task.getTaskMap();
+            names = {'PhotoStim_VolumeDivider','PhotoStim_VolumeDO','PhotoStim_VolumeMonitor'};
+            if taskMap.isKey(names{2}), delete(taskMap(names{2})); end
+            divideBy = obj.timing.divideBy;
+            if obj.dividerPlanes ~= divideBy || isempty(obj.hDividerTask)
+                assert(~obj.dividerRunning, ...
+                    'Cannot change the volume divider while it is running.');
+                obj.stopVolumeCounter();
+                obj.configureDividerTask();
+            end
+            obj.hOutputTask = dabs.ni.daqmx.Task(names{2});
+            obj.outputTaskConfigured=false;
+            if isempty(obj.hMonitorTask)
+                obj.configureVolumeCountTask();
+            end
+            try
+                obj.hOutputTask.createDOChan(obj.outputDevice,obj.outputChannel);
+                obj.hOutputTask.cfgDigEdgeStartTrig(obj.counterOutput,'DAQmx_Val_Rising');
+                obj.hOutputTask.cfgSampClkTiming(obj.sampleRateHz,'DAQmx_Val_FiniteSamps',numel(obj.waveform));
+                obj.hOutputTask.cfgOutputBuffer(numel(obj.waveform));
+                obj.hOutputTask.set('startTrigRetriggerable',true);
+                obj.hOutputTask.writeDigitalData(uint8(obj.waveform)*uint8(128),inf,false);
+                obj.hOutputTask.control('DAQmx_Val_Task_Verify');
+                obj.outputTaskConfigured=true;
+            catch ME
+                obj.stop();
+                rethrow(ME);
+            end
+        end
+        function configureVolumeCountTask(obj)
+            taskMap=dabs.ni.daqmx.Task.getTaskMap();
+            taskName='PhotoStim_VolumeMonitor';
+            if taskMap.isKey(taskName), delete(taskMap(taskName)); end
+            obj.hMonitorTask=dabs.ni.daqmx.Task(taskName);
+            obj.hMonitorTask.createCICountEdgesChan(obj.counterDevice,obj.monitorCounterID,...
+                'PhotoStimVolumeTriggerCount','DAQmx_Val_CountUp','DAQmx_Val_Rising',0);
+            obj.hMonitorTask.channels(1).set('countEdgesTerm',obj.counterOutput);
+            obj.hMonitorTask.control('DAQmx_Val_Task_Verify');
+            obj.volumeCountRunning=false;
+            obj.lastVolumeTriggerCount=0;
+        end
+        function configureDividerTask(obj)
+            taskMap=dabs.ni.daqmx.Task.getTaskMap();
+            taskName='PhotoStim_VolumeDivider';
+            if taskMap.isKey(taskName), delete(taskMap(taskName)); end
+            divideBy=fieldOr(obj.timing,'divideBy',1);
+            if divideBy > 1
+                obj.hDividerTask=dabs.ni.daqmx.Task(taskName);
+                if divideBy == 2, lowTicks=1; highTicks=1; ...
+                else, lowTicks=divideBy-2; highTicks=2; end
+                obj.hDividerTask.createCOPulseChanTicks(obj.counterDevice,obj.counterID,...
+                    taskName,obj.frameClockTerminal,lowTicks,highTicks,0);
+                obj.hDividerTask.cfgImplicitTiming('DAQmx_Val_ContSamps');
+                obj.counterOutput=['/' obj.counterDevice '/Ctr' num2str(obj.counterID) 'InternalOutput'];
+            else
+                obj.hDividerTask=[];
+                obj.counterOutput=obj.frameClockTerminal;
+            end
+            obj.dividerPlanes=divideBy;
+        end
+    end
+end
+
+function value = fieldOr(s,name,defaultValue)
+if isstruct(s) && isfield(s,name), value=s.(name); else, value=defaultValue; end
+end

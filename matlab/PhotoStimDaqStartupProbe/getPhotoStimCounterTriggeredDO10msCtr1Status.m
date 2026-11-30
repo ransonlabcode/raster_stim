@@ -1,0 +1,4 @@
+function s=getPhotoStimCounterTriggeredDO10msCtr1Status()
+global photoStimCounterTriggeredDO10msCtr1
+s=photoStimCounterTriggeredDO10msCtr1.status();
+end

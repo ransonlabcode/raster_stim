@@ -1,0 +1,98 @@
+# raster_stim
+
+MATLAB/ScanImage software for preparing and testing raster-synchronised digital photostimulation waveforms.
+
+The current implementation includes:
+
+- 1 MHz hardware-timed digital TTL output on a selected DAQ line.
+- Frame-clock division to produce one trigger per volume.
+- A persistent volume counter that is reset before acquisition.
+- A per-ARM counter baseline so previous acquisitions do not terminate a new run.
+- Every-volume and every-other-volume schedules.
+- Stripes and 100-pixel checkerboard patterns.
+- Ideal and effective sampled-mask previews.
+- A software GUI and authenticated MATLAB UDP listener.
+
+This code is intended for commissioning with the laser and PMTs disabled. It does not configure the AOM optical path automatically.
+
+## Repository layout
+
+```text
+matlab/PhotoStimDaqStartupProbe/   MATLAB controller, GUI, waveform, and test files
+examples/                          Example MDF with the DAQ shutter disabled
+```
+
+## Requirements
+
+- MATLAB R2019b.
+- ScanImage 5.7-compatible source tree and `dabs.ni.daqmx` support.
+- NI-DAQmx installed and visible to MATLAB.
+- A configured ScanImage resonant acquisition.
+- The current tested hardware route:
+  - frame source: `/PXI1Slot3/PXI_Trig1`
+  - divider: `PXI1Slot4/ctr0`
+  - counter monitor: `PXI1Slot4/ctr1`
+  - photostimulation output: `PXI1Slot4/port0/line7`
+
+Verify these terminals against the local wiring before enabling hardware output.
+
+## Installation
+
+1. Add the package directory to the MATLAB path:
+
+   ```matlab
+   addpath('C:\Code\raster_stim\matlab\PhotoStimDaqStartupProbe');
+   savepath;
+   ```
+
+2. Ensure the ScanImage source tree is already on the MATLAB path. The code calls:
+
+   ```matlab
+   scanimage.util.computeresscanmask
+   dabs.ni.daqmx.Task
+   ```
+
+3. Review the example MDF before using it. The included example disables the ScanImage DAQ shutter to avoid the known shared-resource conflict between the shutter task on `PXI1Slot4/PFI12` and the hardware-timed digital output task on `PXI1Slot4/port0/line7`.
+
+4. Use a local startup script to add the package path and open the GUI after ScanImage has loaded. For example:
+
+   ```matlab
+   addpath('C:\Code\raster_stim\matlab\PhotoStimDaqStartupProbe');
+   startPhotoStimGui(hSI);
+   ```
+
+5. For remote MATLAB control, start the authenticated UDP evaluator separately and keep its token private.
+
+## Basic workflow
+
+With laser and PMTs off:
+
+```matlab
+addpath('C:\Code\raster_stim\matlab\PhotoStimDaqStartupProbe');
+startPhotoStimGui(hSI);
+```
+
+In the GUI:
+
+1. Select a pattern and stimulation schedule.
+2. Press **RESET COUNTER** while ScanImage is idle. This starts the monitor first, waits the configured lead time, then starts the frame divider.
+3. Press **PREP** to build and load the waveform.
+4. Press **ARM** before starting acquisition.
+5. Start a ScanImage grab.
+6. Use **STOP** to stop stimulation output. The persistent volume counter is deliberately left running.
+
+The GUI displays the absolute hardware volume count separately from the stimulation-relative count. `generatedSamples` is only meaningful while the output task is armed; after completion the final value is retained.
+
+## Safety and hardware notes
+
+- Begin with the laser and PMTs disabled and verify the TTL on an oscilloscope or isolated input.
+- Do not assume a DAQ terminal is free from the ScanImage task list alone; verify wiring and DAQmx reservations.
+- The shutter-disabled MDF is suitable only when the experiment’s beam-safety procedure is handled externally.
+- Reset the volume counter after changing the number of planes or other acquisition geometry.
+- Do not change the divider configuration during acquisition.
+
+## Validation
+
+The effective preview accounts for the resonant dwell allocation and the selected output sample rate. At 1 MHz, coarse patterns such as 100-pixel checks are representable with quantized edges, but individual-pixel stimulation is not.
+
+The package contains diagnostic scripts, but hardware tests should be run only with the relevant output disconnected or safely monitored until timing and electrical levels have been verified.
