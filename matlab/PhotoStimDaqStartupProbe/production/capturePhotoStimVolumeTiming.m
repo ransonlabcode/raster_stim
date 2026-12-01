@@ -18,6 +18,11 @@ timing.sampleRateAcq = hSI.hScan2D.hAcq.sampleRateAcq;
 timing.acquisitionMask = hSI.hScan2D.hAcq.mask;
 timing.stateMachineLoopRate = hSI.hScan2D.hAcq.stateMachineLoopRate;
 timing.triggerHoldOff = hSI.hScan2D.hAcq.triggerHoldOff;
+timing.resonantTimebaseNominalRate = hSI.hScan2D.resonantTimebaseNominalRate;
+timing.resonantTimebaseTicksPerPeriod = hSI.hScan2D.resonantTimebaseTicksPerPeriod;
+timing.resonantTimebaseRateHz = hSI.hScan2D.scannerFrequency * ...
+    timing.resonantTimebaseTicksPerPeriod;
+timing.resonantTimebaseTerminal = hSI.hScan2D.hTrig.getPXITerminal('resonantTimebaseOut');
 timing.framesPerVolume = hSI.hStackManager.numFramesPerVolumeWithFlyback;
 timing.volumeDurationS = timing.framesPerVolume * timing.framePeriodS;
 timing.scanMode = char(hSI.hScan2D.scanMode);

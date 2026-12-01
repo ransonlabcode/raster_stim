@@ -18,6 +18,8 @@ classdef PhotoStimVolumeController < handle
         prepared = false
         armed = false
         sampleRateHz = 1e6
+        sampleClockMode = 'resonanttimebase'
+        sampleClockSource = '/PXI1Slot4/PXI_Trig6'
         offGuardS = 0.010
         frameStartOffsetS = 0
         linePeriodCorrectionS = 0
@@ -87,6 +89,8 @@ classdef PhotoStimVolumeController < handle
             obj.lastVolumeTriggerCount = 0;
             obj.lastGeneratedSamples = 0;
             if isfield(options,'sampleRateHz'), obj.sampleRateHz = options.sampleRateHz; end
+            if isfield(options,'sampleClockMode'), obj.sampleClockMode = lower(char(options.sampleClockMode)); end
+            if isfield(options,'sampleClockSource'), obj.sampleClockSource = char(options.sampleClockSource); end
             if isfield(options,'offGuardS'), obj.offGuardS = options.offGuardS; end
             if isfield(options,'frameStartOffsetS'), obj.frameStartOffsetS = options.frameStartOffsetS; end
             if isfield(options,'linePeriodCorrectionS'), obj.linePeriodCorrectionS = options.linePeriodCorrectionS; end
@@ -109,7 +113,15 @@ classdef PhotoStimVolumeController < handle
                 'everyNthVolume',obj.everyNthVolume,'pattern',obj.pattern, ...
                 'checkerSizePixels',obj.checkerSizePixels, ...
                 'recordVolumes',obj.requestedVolumes);
-            [obj.waveform,obj.timing] = buildPhotoStimPlaceholderVolumeTTL(obj.hSI,buildOptions);
+            if strcmp(obj.sampleClockMode,'resonanttimebase')
+                [obj.waveform,obj.timing] = buildPhotoStimResonantTTL(obj.hSI,buildOptions);
+                obj.sampleClockSource = obj.timing.sampleClockSource;
+                obj.sampleRateHz = obj.timing.sampleRateHz;
+            elseif strcmp(obj.sampleClockMode,'onboard')
+                [obj.waveform,obj.timing] = buildPhotoStimPlaceholderVolumeTTL(obj.hSI,buildOptions);
+            else
+                error('Unsupported sampleClockMode: %s',obj.sampleClockMode);
+            end
             obj.completionTriggerTarget = 1;
             obj.lastDividerSyncTime = now;
             obj.timing.stimDurationS = obj.stimDurationS;
@@ -120,6 +132,8 @@ classdef PhotoStimVolumeController < handle
             obj.timing.volumePulseTerminal = obj.volumePulseTerminal;
             obj.timing.volumePulseRouteConnected = obj.volumePulseRouteConnected;
             obj.timing.outputChannel = [obj.outputDevice '/' obj.outputChannel];
+            obj.timing.sampleClockMode = obj.sampleClockMode;
+            obj.timing.sampleClockSource = obj.sampleClockSource;
             obj.timing.retriggerable = false;
             obj.createTasks();
             obj.timing.volumePulseRouteConnected = obj.volumePulseRouteConnected;
@@ -194,6 +208,7 @@ classdef PhotoStimVolumeController < handle
             s = struct('prepared',obj.prepared,'armed',obj.armed, ...
                 'outputMode',obj.outputMode,'staticHigh',obj.staticHigh, ...
                 'sampleRateHz',obj.sampleRateHz,'sampleCount',numel(obj.waveform), ...
+                'sampleClockMode',obj.sampleClockMode,'sampleClockSource',obj.sampleClockSource, ...
                 'outputChannel',[obj.outputDevice '/' obj.outputChannel], ...
                 'counterOutput',obj.counterOutput,'volumePulseTerminal',obj.volumePulseTerminal, ...
                 'volumePulseRouteConnected',obj.volumePulseRouteConnected, ...
@@ -442,7 +457,14 @@ classdef PhotoStimVolumeController < handle
             try
                 obj.hOutputTask.createDOChan(obj.outputDevice,obj.outputChannel);
                 obj.hOutputTask.cfgDigEdgeStartTrig(obj.counterOutput,'DAQmx_Val_Rising');
-                obj.hOutputTask.cfgSampClkTiming(obj.sampleRateHz,'DAQmx_Val_FiniteSamps',numel(obj.waveform));
+                if strcmp(obj.sampleClockMode,'resonanttimebase')
+                    obj.hOutputTask.cfgSampClkTiming(obj.sampleRateHz, ...
+                        'DAQmx_Val_FiniteSamps',numel(obj.waveform), ...
+                        obj.sampleClockSource,'DAQmx_Val_Rising');
+                else
+                    obj.hOutputTask.cfgSampClkTiming(obj.sampleRateHz, ...
+                        'DAQmx_Val_FiniteSamps',numel(obj.waveform));
+                end
                 obj.hOutputTask.cfgOutputBuffer(numel(obj.waveform));
                 % Play the complete requested schedule as one finite record.
                 % Later volume edges cannot extend the record.
