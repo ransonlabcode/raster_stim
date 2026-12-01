@@ -168,6 +168,25 @@ classdef PhotoStimVolumeController < handle
         function frames = getValidationFrames(obj)
             frames=obj.validationFrames;
         end
+        function frames = getLiveDisplayFrames(obj)
+            % Live display only; final validation remains completed-buffer
+            % only so it cannot expose a partially updated frame as final.
+            frames=capturePhotoStimDisplayFrames(obj.hSI,true);
+        end
+        function ready = updateValidationFrames(obj)
+            % Capture only after ScanImage has published its completed
+            % per-plane buffer. This avoids reading the live stripe buffer.
+            if obj.validationReady
+                ready=true;
+                return
+            end
+            if isempty(obj.hSI.hDisplay.lastAcqStripeDataBuffer)
+                ready=false;
+                return
+            end
+            obj.captureValidationFrames();
+            ready=obj.validationReady;
+        end
         function s = status(obj)
             s = struct('prepared',obj.prepared,'armed',obj.armed, ...
                 'outputMode',obj.outputMode,'staticHigh',obj.staticHigh, ...
@@ -383,7 +402,12 @@ classdef PhotoStimVolumeController < handle
         end
         function captureValidationFrames(obj)
             try
-                obj.validationFrames=capturePhotoStimDisplayFrames(obj.hSI);
+                frames=capturePhotoStimDisplayFrames(obj.hSI);
+                if isempty(frames)
+                    obj.validationReady=false;
+                    return
+                end
+                obj.validationFrames=frames;
                 obj.validationReady=true;
                 obj.validationVersion=obj.validationVersion+1;
                 obj.validationError='';

@@ -36,7 +36,8 @@ ui.schedule = uicontrol(hFig,'Style','popupmenu', ...
 uicontrol(hFig,'Style','text','String','Spatial pattern', ...
     'HorizontalAlignment','left','Position',[20 604 150 22]);
 ui.pattern = uicontrol(hFig,'Style','popupmenu', ...
-    'String',{'Stripes','Checkerboard (100 px)','All high','TEST: constant high'},'Value',1, ...
+    'String',{'Stripes','Checkerboard (100 px)','Center strip 100 px (frames 1,3,5)', ...
+    'All high','TEST: constant high'},'Value',1, ...
     'Tag','PhotoStimGuiPattern','BackgroundColor','white','Position',[175 603 170 25]);
 uicontrol(hFig,'Style','text','String','Output mode', ...
     'HorizontalAlignment','left','Position',[20 570 150 22]);
@@ -131,8 +132,9 @@ end
         patternValue=get(ui.pattern,'Value');
         pattern='stripes';
         if patternValue == 2, pattern='checkerboard'; end
-        if patternValue == 3, pattern='allhigh'; end
-        if patternValue == 4, pattern='constant_high_test'; end
+        if patternValue == 3, pattern='center_strip_frames_1_3_5'; end
+        if patternValue == 4, pattern='allhigh'; end
+        if patternValue == 5, pattern='constant_high_test'; end
         try
             set(ui.statusText,'String',sprintf('PREP requested for %.6g s, every %d volume(s)...', ...
                 durationS,everyNthVolume));
@@ -230,7 +232,18 @@ end
                 end
             end
             s=photoStimStatus();
+            if isfield(s,'completed') && s.completed && ...
+                    ~s.validationReady && ~isempty(photoStimVolumeController)
+                photoStimVolumeController.updateValidationFrames();
+                s=photoStimStatus();
+            end
             updateStatusFields(s);
+            if ~s.validationReady && ~isempty(photoStimVolumeController)
+                liveFrames=photoStimVolumeController.getLiveDisplayFrames();
+                if ~isempty(liveFrames)
+                    updateObservedPreview(liveFrames,s,false);
+                end
+            end
             if isfield(s,'validationReady') && s.validationReady && ...
                     s.validationVersion ~= lastValidationVersion
                 updateObservedPreview(photoStimVolumeController.getValidationFrames(),s);
@@ -289,7 +302,8 @@ end
         end
     end
 
-    function updateObservedPreview(frames,s)
+    function updateObservedPreview(frames,s,isCompleted)
+        if nargin < 3, isCompleted = logicalValue(s,'validationReady'); end
         ui=guidata(hFig);
         cla(ui.observedAxes);
         if isempty(frames)
@@ -327,8 +341,13 @@ end
         imagesc(ui.observedAxes,canvas);
         axis(ui.observedAxes,'image','off');
         colormap(ui.observedAxes,gray(256));
-        title(ui.observedAxes,sprintf('Observed rolling average: %d planes, version %d', ...
-            numel(selected),s.validationVersion));
+        if isCompleted
+            titleText='Observed completed frames';
+        else
+            titleText='Live rolling preview';
+        end
+        title(ui.observedAxes,sprintf('%s: %d planes, version %d', ...
+            titleText,numel(selected),s.validationVersion));
     end
 
     function previewModeCallback(~,~)
@@ -344,7 +363,7 @@ end
         f=max(1,round(t.framesPerVolume));
         previewValue=get(ui.previewMode,'Value');
         if previewValue == 2
-            oneFrameMask=buildEffectivePreviewMask(t,p,l);
+            oneFrameMask=[];
             previewLabel='effective 1 MHz sampled mask';
         elseif strcmpi(photoStimVolumeController.pattern,'allhigh') || ...
                 strcmpi(photoStimVolumeController.pattern,'constant_high_test')
@@ -359,6 +378,11 @@ end
             oneFrameMask=mod(floor(xx/photoStimVolumeController.checkerSizePixels) + ...
                 floor(yy/photoStimVolumeController.checkerSizePixels),2)==0;
             previewLabel='ideal checkerboard (100 px)';
+        elseif strcmpi(photoStimVolumeController.pattern,'center_strip_frames_1_3_5')
+            oneFrameMask=false(l,p);
+            stripStart=floor((p-100)/2)+1;
+            oneFrameMask(:,stripStart:stripStart+99)=true;
+            previewLabel='center strip 100 px on frames 1, 3, 5';
         else
             lineState=mod(floor((0:l-1)'/photoStimVolumeController.lineBlockSize),2)==0;
             oneFrameMask=repmat(lineState,1,p);
@@ -407,7 +431,18 @@ end
             row=floor((frameIdx-1)/nCols);
             x0=tileGap+col*(p+tileGap)+1;
             y0=tileGap+row*(l+tileGap)+1;
-            montage(y0:y0+l-1,x0:x0+p-1)=oneFrameMask;
+            if previewValue == 2
+                frameMask=buildEffectivePreviewMask(t,p,l,frameIdx);
+            elseif strcmpi(photoStimVolumeController.pattern,'center_strip_frames_1_3_5')
+                frameMask=false(l,p);
+                if any(frameIdx == [1 3 5])
+                    stripStart=floor((p-100)/2)+1;
+                    frameMask(:,stripStart:stripStart+99)=true;
+                end
+            else
+                frameMask=oneFrameMask;
+            end
+            montage(y0:y0+l-1,x0:x0+p-1)=frameMask;
             ui.frameLabels(frameIdx)=text(ui.frameAxes,x0+p/2,max(1,y0-5), ...
                 sprintf('Frame %d',frameIdx),'HorizontalAlignment','center', ...
                 'FontWeight','bold','Color','black');
@@ -468,9 +503,10 @@ end
         drawnow;
     end
 
-    function mask=buildEffectivePreviewMask(t,p,l)
+    function mask=buildEffectivePreviewMask(t,p,l,frameIdx)
         % Reconstruct the physically representable pixel mask from the
         % actual 1 MHz TTL samples used by the waveform builder.
+        if nargin < 4, frameIdx=1; end
         mask=false(l,p);
         if ~isfield(t,'binCounts') || isempty(t.binCounts), return, end
         bins=t.binCounts(:);
@@ -488,6 +524,12 @@ end
             elseif strcmpi(photoStimVolumeController.pattern,'checkerboard')
                 scanMask=mod(floor(x/photoStimVolumeController.checkerSizePixels) + ...
                     floor((lineIdx-1)/photoStimVolumeController.checkerSizePixels),2)==0;
+            elseif strcmpi(photoStimVolumeController.pattern,'center_strip_frames_1_3_5')
+                scanMask=false(1,p);
+                if any(frameIdx == [1 3 5])
+                    stripStart=floor((p-100)/2)+1;
+                    scanMask(stripStart:stripStart+99)=true;
+                end
             else
                 lineHigh=mod(floor((lineIdx-1)/photoStimVolumeController.lineBlockSize),2)==0;
                 scanMask=repmat(lineHigh,1,p);
@@ -546,6 +588,8 @@ elseif strcmpi(pattern,'allhigh')
     label='all high';
 elseif strcmpi(pattern,'checkerboard')
     label='checkerboard (100 px)';
+elseif strcmpi(pattern,'center_strip_frames_1_3_5')
+    label='center strip 100 px (frames 1, 3, 5)';
 else
     label='stripes';
 end

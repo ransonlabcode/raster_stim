@@ -20,8 +20,9 @@ assert(timing.framesPerVolume >= 1 && timing.framesPerVolume == round(timing.fra
 assert(options.offGuardS >= 0 && options.offGuardS < timing.volumeDurationS, ...
     'offGuardS must be shorter than one volume.');
 pattern = lower(char(options.pattern));
-assert(ismember(pattern,{'stripes','checkerboard','allhigh','constant_high_test'}), ...
-    'pattern must be stripes, checkerboard, allhigh, or constant_high_test.');
+assert(ismember(pattern,{'stripes','checkerboard','center_strip_frames_1_3_5', ...
+    'allhigh','constant_high_test'}), ...
+    'pattern must be stripes, checkerboard, center_strip_frames_1_3_5, allhigh, or constant_high_test.');
 assert(options.checkerSizePixels >= 1 && isfinite(options.checkerSizePixels), ...
     'checkerSizePixels must be positive.');
 assert(isfinite(options.sampleRateHz) && options.sampleRateHz > 0, ...
@@ -73,6 +74,12 @@ for frameIdx = 1:timing.framesPerVolume
         elseif strcmp(pattern,'checkerboard')
             lineMask = mod(floor(x/options.checkerSizePixels) + ...
                 floor((lineIdx-1)/options.checkerSizePixels),2) == 0;
+        elseif strcmp(pattern,'center_strip_frames_1_3_5')
+            lineMask = false(1,timing.pixelsPerLine);
+            if any(frameIdx == [1 3 5])
+                stripStart = floor((timing.pixelsPerLine-100)/2) + 1;
+                lineMask(stripStart:stripStart+99) = true;
+            end
         else
             lineHigh = mod(floor((lineIdx-1) / options.lineBlockSize),2) == 0;
             lineMask = repmat(lineHigh,1,timing.pixelsPerLine);
@@ -141,6 +148,7 @@ timing.windowSamples = numel(waveform);
 timing.lineBlockSize = options.lineBlockSize;
 timing.pattern = pattern;
 timing.checkerSizePixels = options.checkerSizePixels;
+timing.centerStripWidthPixels = 100;
 timing.everyNthVolume = options.everyNthVolume;
 timing.retriggerable = false;
 timing.divideBy = timing.framesPerVolume;
