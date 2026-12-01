@@ -65,3 +65,15 @@ each frame or alternates between forward and reverse lines, a separate
 line-phase/reversal correction is required. The resonant clock should remain
 unchanged while making that calibration so spatial alignment is not confused
 with long-term synchronization.
+
+## Offset validation run
+
+The recommended global offset was tested at `frameStartOffsetS = -9.95e-6`.
+The 50-volume run again acquired 265 frames, detected all 150 expected
+stimulated frames, generated `8,316,000` samples, and completed normally.
+Overall drift remained negligible at approximately `-0.00046 pixels/frame`.
+
+After mirroring the reverse-going lines, the first-line center was near
+`255.0 pixels`, while the desired center is `256.0 pixels`. This places the
+global offset within about one pixel; the remaining approximately `1.5 pixel`
+odd/even difference is the separate line-phase correction noted above.
