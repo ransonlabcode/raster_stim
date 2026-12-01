@@ -44,7 +44,7 @@ beamDaqs(1).voltageRanges = [5 2];     % Scalar or array of values specifying vo
 beamDaqs(1).calInputChanIDs = [NaN NaN];     % Array of integers specifying AI channel IDs, one for each beam modulation channel. Values of nan specify no calibration for particular beam.
 beamDaqs(1).calOffsets = [0.0614063 0.0562927];     % Array of beam calibration offset voltages for each beam calibration channel
 beamDaqs(1).calUseRejectedLight = [false false];     % Scalar or array indicating if rejected light (rather than transmitted light) for each beam's modulation device should be used to calibrate the transmission curve
-beamDaqs(1).calOpenShutterIDs = 1;     % Array of shutter IDs that must be opened for calibration (ie shutters before light modulation device).
+beamDaqs(1).calOpenShutterIDs = [];    % Shutters are disabled in this commissioning MDF.
 
 %% Motors
 % Motor used for X/Y/Z motion, including stacks.
@@ -90,7 +90,7 @@ simulated = false;     % This scanner is simulated
 nominalResScanFreq = 7910;     % [Hz] nominal frequency of the resonant scanner
 polygonalScanner = false;     % (optional) Set to true if using a polygonal scanner instead of a resonant scanner
 beamDaqID = 1;     % Numeric: ID of the beam DAQ to use with the resonant scan system
-shutterIDs = 1;     % Array of the shutter IDs that must be opened for resonant scan system to operate
+shutterIDs = [];     % Shutters are disabled in this commissioning MDF.
 
 digitalIODeviceName = 'PXI1Slot3';     % String: Device name of the DAQ board or FlexRIO FPGA that is used for digital inputs/outputs (triggers/clocks etc). If it is a DAQ device, it must be installed in the same PXI chassis as the FlexRIO Digitizer
 

@@ -4,6 +4,9 @@ frames = struct('zIndex',{},'zValue',{},'frameNumber',{},'imageData',{});
 buffer = hSI.hDisplay.rollingStripeDataBuffer;
 if isempty(buffer), return; end
 factor = hSI.hDisplay.displayRollingAverageFactor;
+if ~isnumeric(factor) || ~isscalar(factor) || ~isfinite(factor) || factor <= 0
+    factor = 1;
+end
 zValues = hSI.hDisplay.displayZs;
 for z = 1:numel(buffer)
     if isempty(buffer{z}) || numel(buffer{z}) < 1, continue; end

@@ -1,5 +1,5 @@
 function [waveform, timing] = buildPhotoStimPlaceholderVolumeTTL(hSI, options)
-%BUILDPHOTOSTIMPLACEHOLDERVOLUMETTL Build a 1 MHz five-frame line pattern.
+%BUILDPHOTOSTIMPLACEHOLDERVOLUMETTL Build a raster-synchronised volume TTL.
 if nargin < 2 || isempty(options), options = struct(); end
 if ~isfield(options,'sampleRateHz'), options.sampleRateHz = 1e6; end
 if ~isfield(options,'offGuardS'), options.offGuardS = 0.010; end
@@ -8,6 +8,8 @@ if ~isfield(options,'everyNthVolume'), options.everyNthVolume = 1; end
 if ~isfield(options,'recordVolumes'), options.recordVolumes = 1; end
 if ~isfield(options,'pattern'), options.pattern = 'stripes'; end
 if ~isfield(options,'checkerSizePixels'), options.checkerSizePixels = 100; end
+if ~isfield(options,'frameStartOffsetS'), options.frameStartOffsetS = 0; end
+if ~isfield(options,'aomOpticalDelayS'), options.aomOpticalDelayS = 1e-6; end
 
 timing = capturePhotoStimVolumeTiming(hSI, options.sampleRateHz);
 assert(~timing.mroiEnable, 'The first placeholder generator supports full-field imaging only.');
@@ -22,8 +24,28 @@ assert(ismember(pattern,{'stripes','checkerboard','allhigh','constant_high_test'
     'pattern must be stripes, checkerboard, allhigh, or constant_high_test.');
 assert(options.checkerSizePixels >= 1 && isfinite(options.checkerSizePixels), ...
     'checkerSizePixels must be positive.');
+assert(isfinite(options.sampleRateHz) && options.sampleRateHz > 0, ...
+    'sampleRateHz must be positive and finite.');
+assert(isfinite(options.lineBlockSize) && options.lineBlockSize >= 1 && ...
+    options.lineBlockSize == round(options.lineBlockSize), ...
+    'lineBlockSize must be a positive integer.');
+assert(isfinite(options.everyNthVolume) && options.everyNthVolume >= 1 && ...
+    options.everyNthVolume == round(options.everyNthVolume), ...
+    'everyNthVolume must be a positive integer.');
+assert(isfinite(options.recordVolumes) && options.recordVolumes >= 1 && ...
+    options.recordVolumes == round(options.recordVolumes), ...
+    'recordVolumes must be a positive integer.');
+assert(isfinite(options.frameStartOffsetS), ...
+    'frameStartOffsetS must be finite.');
+assert(isfinite(options.aomOpticalDelayS) && options.aomOpticalDelayS >= 0, ...
+    'aomOpticalDelayS must be finite and nonnegative.');
+assert(options.offGuardS + options.aomOpticalDelayS < timing.volumeDurationS, ...
+    'offGuardS plus aomOpticalDelayS must be shorter than one volume.');
 
-windowDurationS = timing.volumeDurationS - options.offGuardS;
+% The TTL must lead the optical response, while the electrical low must
+% precede the clean-frame boundary by both the configured guard and the AOM
+% optical delay.
+windowDurationS = timing.volumeDurationS - options.offGuardS - options.aomOpticalDelayS;
 windowSamples = max(1, floor(windowDurationS * timing.sampleRateHz));
 oneVolumeSamples = max(1,round(timing.volumeDurationS * timing.sampleRateHz));
 oneVolumeWaveform = false(windowSamples,1);
@@ -33,10 +55,17 @@ binCounts = scanimage.util.computeresscanmask( ...
 
 lineSamples = timing.linePeriodS * timing.sampleRateHz;
 assert(lineSamples > 0, 'Invalid line period.');
+triggerHoldOffS = timing.triggerHoldOff / timing.stateMachineLoopRate;
+scanOffsetS = triggerHoldOffS + timing.linePhase + options.frameStartOffsetS - ...
+    options.aomOpticalDelayS;
+offsetSamples = round(scanOffsetS * timing.sampleRateHz);
+frameSamples = round(timing.framePeriodS * timing.sampleRateHz);
 for frameIdx = 1:timing.framesPerVolume
-    frameStart = round((frameIdx-1) * timing.framePeriodS * timing.sampleRateHz);
     for lineIdx = 1:timing.linesPerFrame
-        lineStart = frameStart + round((lineIdx-1) * lineSamples);
+        % Derive each line boundary from absolute time. This avoids applying
+        % a rounded line length repeatedly and accumulating phase error.
+        lineStart = round(((frameIdx-1) * timing.framePeriodS + ...
+            (lineIdx-1) * timing.linePeriodS) * timing.sampleRateHz);
         if lineStart >= windowSamples, continue; end
         x = 0:(timing.pixelsPerLine-1);
         if strcmp(pattern,'allhigh')
@@ -48,21 +77,30 @@ for frameIdx = 1:timing.framesPerVolume
             lineHigh = mod(floor((lineIdx-1) / options.lineBlockSize),2) == 0;
             lineMask = repmat(lineHigh,1,timing.pixelsPerLine);
         end
-        if timing.bidirectional && mod(lineIdx,2)==0
+        reverseLine = timing.bidirectional && xor(timing.reverseLineRead, ...
+            ~mod(lineIdx,2));
+        dwell = binCounts(:);
+        if reverseLine
             lineMask = fliplr(lineMask);
+            dwell = flipud(dwell);
         end
         lineMask = lineMask(:);
-        lineTTL = repelem(lineMask, binCounts(:));
+        lineTTL = repelem(lineMask, dwell);
         lineTTL = logical(lineTTL(:));
         lineSpan = max(0, round(lineSamples));
         if numel(lineTTL) > lineSpan
             error('Pixel allocation exceeds the physical line period.');
         end
         preBlank = floor((lineSpan - numel(lineTTL))/2);
-        first = lineStart + preBlank + 1;
-        last = min(windowSamples, first + numel(lineTTL) - 1);
-        if first <= windowSamples && first <= last
-            oneVolumeWaveform(first:last) = lineTTL(1:(last-first+1));
+        first = lineStart + preBlank + offsetSamples + 1;
+        last = first + numel(lineTTL) - 1;
+        lineEnd = lineStart + lineSpan;
+        lo = max([first, lineStart + 1, 1]);
+        hi = min([last, lineEnd, windowSamples]);
+        if lo <= hi
+            sourceLo = lo - first + 1;
+            sourceHi = hi - first + 1;
+            oneVolumeWaveform(lo:hi) = lineTTL(sourceLo:sourceHi);
         end
     end
 end
@@ -88,6 +126,12 @@ for volumeIdx = 1:recordVolumes
 end
 
 timing.offGuardS = options.offGuardS;
+timing.aomOpticalDelayS = options.aomOpticalDelayS;
+timing.frameStartOffsetS = options.frameStartOffsetS;
+timing.triggerHoldOffS = triggerHoldOffS;
+timing.scanOffsetS = scanOffsetS;
+timing.offsetSamples = offsetSamples;
+timing.frameSamples = frameSamples;
 timing.singleVolumeWindowDurationS = windowSamples / timing.sampleRateHz;
 timing.singleVolumeWindowSamples = windowSamples;
 timing.scheduleVolumes = recordVolumes;

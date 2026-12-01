@@ -474,10 +474,7 @@ end
         mask=false(l,p);
         if ~isfield(t,'binCounts') || isempty(t.binCounts), return, end
         bins=t.binCounts(:);
-        wave=photoStimVolumeController.waveform(:);
         sr=photoStimVolumeController.sampleRateHz;
-        lineSamples=t.linePeriodS*sr;
-        lineSpan=max(0,round(lineSamples));
         pixelEdges=asin(linspace(-t.fillFractionSpatial,t.fillFractionSpatial,p+1)) / ...
             (2*pi*t.scannerFrequencyHz) * sr;
         pixelEdges=pixelEdges-pixelEdges(1);
@@ -495,12 +492,13 @@ end
                 lineHigh=mod(floor((lineIdx-1)/photoStimVolumeController.lineBlockSize),2)==0;
                 scanMask=repmat(lineHigh,1,p);
             end
-            reverseLine=t.bidirectional && mod(lineIdx,2)==0;
-            if reverseLine, scanMask=fliplr(scanMask); end
-            activeTTL=repelem(scanMask(:),bins);
-            preBlank=floor((lineSpan-numel(activeTTL))/2);
-            frameStart=round((lineIdx-1)*lineSamples);
-            first=frameStart+preBlank+1;
+            reverseLine=t.bidirectional && xor(t.reverseLineRead,~mod(lineIdx,2));
+            dwell=bins;
+            if reverseLine
+                scanMask=fliplr(scanMask);
+                dwell=flipud(dwell);
+            end
+            activeTTL=repelem(scanMask(:),dwell);
             valid= pixelSampleIndex >= 1 & pixelSampleIndex <= numel(activeTTL);
             sampled=false(1,p);
             sampled(valid)=activeTTL(pixelSampleIndex(valid));
@@ -524,6 +522,11 @@ end
         ui=guidata(hFig);
         try stop(ui.timer); catch, end
         try delete(ui.timer); catch, end
+        if ~isempty(photoStimVolumeController)
+            try photoStimVolumeController.shutdown(); catch ME
+                warning('openPhotoStimGui:Shutdown','%s',ME.message);
+            end
+        end
         delete(hFig);
     end
 end

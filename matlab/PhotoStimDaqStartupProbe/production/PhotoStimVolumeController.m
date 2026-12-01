@@ -20,6 +20,8 @@ classdef PhotoStimVolumeController < handle
         armed = false
         sampleRateHz = 1e6
         offGuardS = 0.010
+        frameStartOffsetS = 0
+        aomOpticalDelayS = 1e-6
         lineBlockSize = 10
         pattern = 'stripes'
         outputMode = 'stimulation'
@@ -84,6 +86,8 @@ classdef PhotoStimVolumeController < handle
             obj.lastGeneratedSamples = 0;
             if isfield(options,'sampleRateHz'), obj.sampleRateHz = options.sampleRateHz; end
             if isfield(options,'offGuardS'), obj.offGuardS = options.offGuardS; end
+            if isfield(options,'frameStartOffsetS'), obj.frameStartOffsetS = options.frameStartOffsetS; end
+            if isfield(options,'aomOpticalDelayS'), obj.aomOpticalDelayS = options.aomOpticalDelayS; end
             if isfield(options,'lineBlockSize'), obj.lineBlockSize = options.lineBlockSize; end
             if isfield(options,'everyNthVolume'), obj.everyNthVolume = options.everyNthVolume; end
             if isfield(options,'pattern'), obj.pattern = lower(char(options.pattern)); end
@@ -92,6 +96,8 @@ classdef PhotoStimVolumeController < handle
             obj.requestedVolumes = max(1,ceil(obj.stimDurationS / previewTiming.volumeDurationS));
             buildOptions = struct('sampleRateHz',obj.sampleRateHz, ...
                 'offGuardS',obj.offGuardS,'lineBlockSize',obj.lineBlockSize, ...
+                'frameStartOffsetS',obj.frameStartOffsetS, ...
+                'aomOpticalDelayS',obj.aomOpticalDelayS, ...
                 'everyNthVolume',obj.everyNthVolume,'pattern',obj.pattern, ...
                 'checkerSizePixels',obj.checkerSizePixels, ...
                 'recordVolumes',obj.requestedVolumes);
@@ -174,6 +180,8 @@ classdef PhotoStimVolumeController < handle
                 'volumeDurationS',fieldOr(obj.timing,'volumeDurationS',NaN), ...
                 'windowDurationS',fieldOr(obj.timing,'windowDurationS',NaN), ...
                 'offGuardS',obj.offGuardS,'everyNthVolume',obj.everyNthVolume, ...
+                'frameStartOffsetS',obj.frameStartOffsetS, ...
+                'aomOpticalDelayS',obj.aomOpticalDelayS, ...
                 'stimDurationS',obj.stimDurationS,'requestedVolumes',obj.requestedVolumes, ...
                 'expectedWaveformPlays',obj.expectedWaveformPlays(), ...
                 'expectedSamples',obj.expectedWaveformPlays()*numel(obj.waveform), ...
@@ -219,6 +227,15 @@ classdef PhotoStimVolumeController < handle
         function stop(obj)
             obj.stopStimTasks();
         end
+        function shutdown(obj)
+            % Release every resource and leave the physical output low.
+            % This is for GUI/ScanImage shutdown; STOP remains lightweight
+            % and does not create a safe-low task unless output may be high.
+            obj.stopStimTasks(false);
+            obj.deleteStaticTask();
+            obj.stopVolumeCounter();
+            obj.forceOutputLow();
+        end
         function n = expectedWaveformPlays(obj)
             if ~isfinite(obj.requestedVolumes) || obj.requestedVolumes <= 0, n=NaN; else, n=1; end
         end
@@ -259,22 +276,19 @@ classdef PhotoStimVolumeController < handle
         function stopVolumeCounter(obj)
             obj.disconnectVolumePulseRoute();
             if ~isempty(obj.hDividerTask)
-                try obj.hDividerTask.abort(); catch, end
-                try obj.hDividerTask.control('DAQmx_Val_Task_Unreserve'); catch, end
-                try delete(obj.hDividerTask); catch, end
+                obj.releaseTask(obj.hDividerTask);
             end
             obj.hDividerTask=[];
             obj.dividerRunning=false;
             if ~isempty(obj.hMonitorTask)
-                try obj.hMonitorTask.abort(); catch, end
-                try obj.hMonitorTask.control('DAQmx_Val_Task_Unreserve'); catch, end
-                try delete(obj.hMonitorTask); catch, end
+                obj.releaseTask(obj.hMonitorTask);
             end
             obj.hMonitorTask=[];
             obj.volumeCountRunning=false;
             obj.dividerPlanes=NaN;
         end
-        function stopStimTasks(obj)
+        function stopStimTasks(obj,forceSafeLow)
+            if nargin < 2, forceSafeLow = true; end
             if ~isempty(obj.completionTimer)
                 try stop(obj.completionTimer); catch, end
                 try delete(obj.completionTimer); catch, end
@@ -285,28 +299,27 @@ classdef PhotoStimVolumeController < handle
                 try delete(obj.validationTimer); catch, end
             end
             obj.validationTimer=[];
-            for h = {obj.hOutputTask}
-                if ~isempty(h{1})
-                    if obj.outputTaskConfigured && obj.armed
-                        try obj.lastGeneratedSamples=h{1}.get('writeTotalSampPerChanGenerated'); catch, end
-                    end
-                    try h{1}.abort(); catch, end
-                    try h{1}.control('DAQmx_Val_Task_Unreserve'); catch, end
-                    try delete(h{1}); catch, end
+            outputCouldStillBeHigh = obj.armed;
+            if obj.outputTaskConfigured && ~isempty(obj.hOutputTask)
+                try
+                    obj.lastGeneratedSamples=obj.hOutputTask.get('writeTotalSampPerChanGenerated');
+                    outputCouldStillBeHigh = outputCouldStillBeHigh && ...
+                        ~obj.hOutputTask.isTaskDone();
+                catch
                 end
             end
+            obj.releaseTask(obj.hOutputTask);
             % The volume monitor intentionally survives PREP/ARM/STOP.
             % It is owned by stopVolumeCounter/delete.
             obj.hOutputTask=[];
             obj.outputTaskConfigured=false;
             obj.prepared=false; obj.armed=false;
-            if ~obj.staticHigh, obj.forceOutputLow(); end
+            if forceSafeLow && outputCouldStillBeHigh && ~obj.staticHigh
+                obj.forceOutputLow();
+            end
         end
         function delete(obj)
-            obj.stopStimTasks();
-            obj.deleteStaticTask();
-            obj.forceOutputLow();
-            obj.stopVolumeCounter();
+            obj.shutdown();
         end
         function [changed,s] = syncDividerIfIdle(obj)
             changed=false;
@@ -325,8 +338,12 @@ classdef PhotoStimVolumeController < handle
             end
             options=struct('stimDurationS',obj.stimDurationS, ...
                 'sampleRateHz',obj.sampleRateHz,'offGuardS',obj.offGuardS, ...
+                'frameStartOffsetS',obj.frameStartOffsetS, ...
+                'aomOpticalDelayS',obj.aomOpticalDelayS, ...
                 'lineBlockSize',obj.lineBlockSize,'everyNthVolume',obj.everyNthVolume, ...
                 'pattern',obj.pattern,'checkerSizePixels',obj.checkerSizePixels);
+            % Release the persistent counter before PREP changes its divider.
+            obj.stopVolumeCounter();
             s=obj.prep(options);
             changed=true;
         end
@@ -357,6 +374,13 @@ classdef PhotoStimVolumeController < handle
         end
     end
     methods (Access=private)
+        function releaseTask(~,task)
+            % DAQmx tasks must be stopped and unreserved before deletion.
+            if isempty(task), return; end
+            try task.abort(); catch, end
+            try task.control('DAQmx_Val_Task_Unreserve'); catch, end
+            try delete(task); catch, end
+        end
         function captureValidationFrames(obj)
             try
                 obj.validationFrames=capturePhotoStimDisplayFrames(obj.hSI);
@@ -370,7 +394,7 @@ classdef PhotoStimVolumeController < handle
         function createTasks(obj)
             taskMap = dabs.ni.daqmx.Task.getTaskMap();
             names = {'PhotoStim_VolumeDivider','PhotoStim_VolumeDO','PhotoStim_VolumeMonitor'};
-            if taskMap.isKey(names{2}), delete(taskMap(names{2})); end
+            if taskMap.isKey(names{2}), obj.releaseTask(taskMap(names{2})); end
             divideBy = obj.timing.divideBy;
             if obj.dividerPlanes ~= divideBy || isempty(obj.hDividerTask)
                 assert(~obj.dividerRunning, ...
@@ -402,7 +426,7 @@ classdef PhotoStimVolumeController < handle
         function configureVolumeCountTask(obj)
             taskMap=dabs.ni.daqmx.Task.getTaskMap();
             taskName='PhotoStim_VolumeMonitor';
-            if taskMap.isKey(taskName), delete(taskMap(taskName)); end
+            if taskMap.isKey(taskName), obj.releaseTask(taskMap(taskName)); end
             obj.hMonitorTask=dabs.ni.daqmx.Task(taskName);
             obj.hMonitorTask.createCICountEdgesChan(obj.counterDevice,obj.monitorCounterID,...
                 'PhotoStimVolumeTriggerCount','DAQmx_Val_CountUp','DAQmx_Val_Rising',0);
@@ -414,7 +438,7 @@ classdef PhotoStimVolumeController < handle
         function configureDividerTask(obj)
             taskMap=dabs.ni.daqmx.Task.getTaskMap();
             taskName='PhotoStim_VolumeDivider';
-            if taskMap.isKey(taskName), delete(taskMap(taskName)); end
+            if taskMap.isKey(taskName), obj.releaseTask(taskMap(taskName)); end
             divideBy=fieldOr(obj.timing,'divideBy',1);
             if divideBy > 1
                 obj.hDividerTask=dabs.ni.daqmx.Task(taskName);
@@ -453,22 +477,23 @@ classdef PhotoStimVolumeController < handle
             % The finite waveform already contains a low guard, but task abort
             % or deletion alone is not a sufficient safe-state guarantee.
             taskName='PhotoStim_VolumeDO_SafeLow';
+            hLow=[];
             try
                 taskMap=dabs.ni.daqmx.Task.getTaskMap();
-                if taskMap.isKey(taskName), delete(taskMap(taskName)); end
+                if taskMap.isKey(taskName), obj.releaseTask(taskMap(taskName)); end
                 hLow=dabs.ni.daqmx.Task(taskName);
                 hLow.createDOChan(obj.outputDevice,obj.outputChannel);
                 hLow.writeDigitalData(uint8(0),inf,true);
-                delete(hLow);
+                obj.releaseTask(hLow);
             catch ME
                 obj.lastError=ME.message;
-                try delete(hLow); catch, end
+                obj.releaseTask(hLow);
             end
         end
         function createStaticHighTask(obj)
             taskName='PhotoStim_ImagingHigh';
             taskMap=dabs.ni.daqmx.Task.getTaskMap();
-            if taskMap.isKey(taskName), delete(taskMap(taskName)); end
+            if taskMap.isKey(taskName), obj.releaseTask(taskMap(taskName)); end
             h=dabs.ni.daqmx.Task(taskName);
             h.createDOChan(obj.outputDevice,obj.outputChannel);
             h.writeDigitalData(uint8(128),inf,true);
@@ -477,8 +502,7 @@ classdef PhotoStimVolumeController < handle
         end
         function deleteStaticTask(obj)
             if ~isempty(obj.hStaticTask)
-                try obj.hStaticTask.abort(); catch, end
-                try delete(obj.hStaticTask); catch, end
+                obj.releaseTask(obj.hStaticTask);
             end
             obj.hStaticTask=[];
             obj.staticHigh=false;

@@ -18,7 +18,12 @@ This code is intended for commissioning with the laser and PMTs disabled. It doe
 ## Repository layout
 
 ```text
-matlab/PhotoStimDaqStartupProbe/   MATLAB controller, GUI, waveform, and test files
+matlab/PhotoStimDaqStartupProbe/production/
+                                   Supported controller, GUI, waveform, and listener API
+matlab/PhotoStimDaqStartupProbe/diagnostics/
+                                   Hardware probes and commissioning scripts; not on startup path
+matlab/PhotoStimDaqStartupProbe/deprecated/
+                                   Retained historical implementations; not on startup path
 matlab_udp/                        Authenticated MATLAB UDP evaluator
 startup/startSIWithUdpEval.m       ScanImage startup entry point
 config/Machine_Data_File_PhotoStimulation.m
@@ -50,10 +55,11 @@ Verify these terminals and the physical PFI11 wiring against the local hardware 
    "C:\Program Files\MATLAB\R2019b\bin\matlab.exe" -r "run('C:\Code\raster_stim\startup\startSIWithUdpEval.m')"
    ```
 
-   The script adds the repository's `matlab_udp` and
-   `matlab/PhotoStimDaqStartupProbe` directories. It retains the separate
-   `C:\Code\siListen` path only for legacy ScanImage helper functions
-   (`siListener`, `zfocus`, and `setBeamCalibration`).
+   The script adds the repository's `matlab_udp` and production photostimulation
+   directory. It intentionally retains the separate `C:\Code\siListen` path
+   as a required external dependency for the legacy ScanImage helper functions
+   (`siListener`, `zfocus`, and `setBeamCalibration`). Startup checks that this
+   dependency and each helper are present before continuing.
 
 2. Ensure the ScanImage source tree is already on the MATLAB path. The code calls:
 
@@ -65,8 +71,9 @@ Verify these terminals and the physical PFI11 wiring against the local hardware 
 3. Review the example MDF before using it. The included example disables the ScanImage DAQ shutter to avoid the known shared-resource conflict between the shutter task on `PXI1Slot4/PFI12` and the hardware-timed digital output task on `PXI1Slot4/port0/line7`.
 
 4. The repository startup script opens the GUI and starts the authenticated
-   UDP evaluator on port 5012. The main evaluator runs on port 5010; keep its
-   token private.
+   photostimulation listener on port 5012. The main evaluator runs on port
+   5010; both listeners are loopback-only, and the main evaluator token must
+   remain private.
 
 ## Basic workflow
 
@@ -100,3 +107,8 @@ The GUI displays the absolute hardware volume count separately from the stimulat
 The effective preview accounts for the resonant dwell allocation and the selected output sample rate. At 1 MHz, coarse patterns such as 100-pixel checks are representable with quantized edges, but individual-pixel stimulation is not.
 
 The package contains diagnostic scripts, but hardware tests should be run only with the relevant output disconnected or safely monitored until timing and electrical levels have been verified.
+
+Diagnostic scripts are not added to the normal startup path. To run one
+deliberately, add `matlab/PhotoStimDaqStartupProbe/diagnostics` to the MATLAB
+path for that session and remove it afterward. The deprecated directory is
+retained for reference only.

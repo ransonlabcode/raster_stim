@@ -13,15 +13,34 @@ global hSICtl
 startupDir = fileparts(mfilename('fullpath'));
 repoRoot = fileparts(startupDir);
 addpath(fullfile(repoRoot,'matlab_udp'));
-addpath('C:\Code\siListen');
-addpath(fullfile(repoRoot,'matlab','PhotoStimDaqStartupProbe'));
+legacySiListenRoot = 'C:\Code\siListen';
+productionRoot = fullfile(repoRoot,'matlab','PhotoStimDaqStartupProbe','production');
+assert(isfolder(legacySiListenRoot), ...
+    'Required external dependency is missing: %s', legacySiListenRoot);
+assert(isfolder(productionRoot), ...
+    'Repository production directory is missing: %s', productionRoot);
+addpath(legacySiListenRoot);
+addpath(productionRoot);
+requiredLegacyFunctions = {'siListener','zfocus','setBeamCalibration'};
+for k = 1:numel(requiredLegacyFunctions)
+    assert(exist(requiredLegacyFunctions{k},'file') == 2 || ...
+        exist(requiredLegacyFunctions{k},'file') == 6, ...
+        'Required external ScanImage helper is not on the MATLAB path: %s', ...
+        requiredLegacyFunctions{k});
+end
 
 % Start control first so its token and UDP endpoint are ready during SI startup.
 listener = startUdpEvalListener(5010);
 
 % Initialize ScanImage with the specified MDF to bypass its MDF chooser.
 mdfPath = fullfile(repoRoot,'config','Machine_Data_File_PhotoStimulation.m');
-[hSI,hSICtl] = scanimage(mdfPath);
+assert(isfile(mdfPath),'Repository MDF is missing: %s',mdfPath);
+try
+    [hSI,hSICtl] = scanimage(mdfPath);
+catch ME
+    try listener.stop(); catch, end
+    rethrow(ME);
+end
 while or(~exist('hSI'),~exist('hSICtl'))
     drawnow
 end
@@ -37,7 +56,10 @@ if isprop(hSI,'hPhotoStimDaqStartupProbe')
     probeTaskName = 'PhotoStim_DO_StartupProbe';
     taskMap = dabs.ni.daqmx.Task.getTaskMap();
     if taskMap.isKey(probeTaskName)
-        delete(taskMap(probeTaskName));
+        staleTask = taskMap(probeTaskName);
+        try staleTask.abort(); catch, end
+        try staleTask.control('DAQmx_Val_Task_Unreserve'); catch, end
+        try delete(staleTask); catch, end
     end
     hSI.hPhotoStimDaqStartupProbe.reinitialize();
 end
