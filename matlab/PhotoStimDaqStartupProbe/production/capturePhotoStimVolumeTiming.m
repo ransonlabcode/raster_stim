@@ -15,6 +15,7 @@ timing.bidirectional = hSI.hScan2D.bidirectional;
 timing.reverseLineRead = hSI.hScan2D.mdfData.reverseLineRead;
 timing.linePhase = hSI.hScan2D.linePhase;
 timing.sampleRateAcq = hSI.hScan2D.hAcq.sampleRateAcq;
+timing.acquisitionMask = hSI.hScan2D.hAcq.mask;
 timing.stateMachineLoopRate = hSI.hScan2D.hAcq.stateMachineLoopRate;
 timing.triggerHoldOff = hSI.hScan2D.hAcq.triggerHoldOff;
 timing.framesPerVolume = hSI.hStackManager.numFramesPerVolumeWithFlyback;

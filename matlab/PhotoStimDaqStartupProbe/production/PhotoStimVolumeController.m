@@ -9,7 +9,6 @@ classdef PhotoStimVolumeController < handle
         outputTaskConfigured = false
         staticHigh = false
         completionTimer = []
-        validationTimer = []
         validationFrames = struct('zIndex',{},'zValue',{},'frameNumber',{},'imageData',{})
         validationReady = false
         validationVersion = 0
@@ -21,6 +20,9 @@ classdef PhotoStimVolumeController < handle
         sampleRateHz = 1e6
         offGuardS = 0.010
         frameStartOffsetS = 0
+        linePeriodCorrectionS = 0
+        framePeriodCorrectionS = 0
+        triggerSlot = 1
         aomOpticalDelayS = 1e-6
         lineBlockSize = 10
         pattern = 'stripes'
@@ -87,6 +89,9 @@ classdef PhotoStimVolumeController < handle
             if isfield(options,'sampleRateHz'), obj.sampleRateHz = options.sampleRateHz; end
             if isfield(options,'offGuardS'), obj.offGuardS = options.offGuardS; end
             if isfield(options,'frameStartOffsetS'), obj.frameStartOffsetS = options.frameStartOffsetS; end
+            if isfield(options,'linePeriodCorrectionS'), obj.linePeriodCorrectionS = options.linePeriodCorrectionS; end
+            if isfield(options,'framePeriodCorrectionS'), obj.framePeriodCorrectionS = options.framePeriodCorrectionS; end
+            if isfield(options,'triggerSlot'), obj.triggerSlot = options.triggerSlot; end
             if isfield(options,'aomOpticalDelayS'), obj.aomOpticalDelayS = options.aomOpticalDelayS; end
             if isfield(options,'lineBlockSize'), obj.lineBlockSize = options.lineBlockSize; end
             if isfield(options,'everyNthVolume'), obj.everyNthVolume = options.everyNthVolume; end
@@ -97,6 +102,9 @@ classdef PhotoStimVolumeController < handle
             buildOptions = struct('sampleRateHz',obj.sampleRateHz, ...
                 'offGuardS',obj.offGuardS,'lineBlockSize',obj.lineBlockSize, ...
                 'frameStartOffsetS',obj.frameStartOffsetS, ...
+                'linePeriodCorrectionS',obj.linePeriodCorrectionS, ...
+                'framePeriodCorrectionS',obj.framePeriodCorrectionS, ...
+                'triggerSlot',obj.triggerSlot, ...
                 'aomOpticalDelayS',obj.aomOpticalDelayS, ...
                 'everyNthVolume',obj.everyNthVolume,'pattern',obj.pattern, ...
                 'checkerSizePixels',obj.checkerSizePixels, ...
@@ -147,12 +155,6 @@ classdef PhotoStimVolumeController < handle
                     obj.volumeCountRunning=true;
                 end
                 obj.hOutputTask.start();
-                captureDelayS = numel(obj.waveform)/obj.sampleRateHz + 0.02;
-                captureDelayS = max(0.001,round(captureDelayS*1000)/1000);
-                obj.validationTimer = timer('ExecutionMode','singleShot', ...
-                    'StartDelay',captureDelayS, ...
-                    'TimerFcn',@(~,~)obj.captureValidationFrames());
-                start(obj.validationTimer);
                 obj.completionTimer = timer('ExecutionMode','fixedSpacing', ...
                     'Period',0.01,'BusyMode','drop', ...
                     'TimerFcn',@(~,~)obj.checkCompletion());
@@ -180,7 +182,8 @@ classdef PhotoStimVolumeController < handle
                 ready=true;
                 return
             end
-            if isempty(obj.hSI.hDisplay.lastAcqStripeDataBuffer)
+            if ~strcmpi(obj.hSI.acqState,'idle') || ...
+                    isempty(obj.hSI.hDisplay.lastAcqStripeDataBuffer)
                 ready=false;
                 return
             end
@@ -313,11 +316,6 @@ classdef PhotoStimVolumeController < handle
                 try delete(obj.completionTimer); catch, end
             end
             obj.completionTimer=[];
-            if ~isempty(obj.validationTimer)
-                try stop(obj.validationTimer); catch, end
-                try delete(obj.validationTimer); catch, end
-            end
-            obj.validationTimer=[];
             outputCouldStillBeHigh = obj.armed;
             if obj.outputTaskConfigured && ~isempty(obj.hOutputTask)
                 try
@@ -343,7 +341,7 @@ classdef PhotoStimVolumeController < handle
         function [changed,s] = syncDividerIfIdle(obj)
             changed=false;
             s=obj.status();
-            if isempty(obj.hSI) || obj.armed, return, end
+            if isempty(obj.hSI) || obj.armed || ~obj.dividerRunning, return, end
             if ~strcmpi(obj.hSI.acqState,'idle'), return, end
             currentPlanes=obj.hSI.hStackManager.numFramesPerVolumeWithFlyback;
             configuredPlanes=fieldOr(obj.timing,'framesPerVolume',NaN);
@@ -358,6 +356,9 @@ classdef PhotoStimVolumeController < handle
             options=struct('stimDurationS',obj.stimDurationS, ...
                 'sampleRateHz',obj.sampleRateHz,'offGuardS',obj.offGuardS, ...
                 'frameStartOffsetS',obj.frameStartOffsetS, ...
+                'linePeriodCorrectionS',obj.linePeriodCorrectionS, ...
+                'framePeriodCorrectionS',obj.framePeriodCorrectionS, ...
+                'triggerSlot',obj.triggerSlot, ...
                 'aomOpticalDelayS',obj.aomOpticalDelayS, ...
                 'lineBlockSize',obj.lineBlockSize,'everyNthVolume',obj.everyNthVolume, ...
                 'pattern',obj.pattern,'checkerSizePixels',obj.checkerSizePixels);
@@ -382,7 +383,6 @@ classdef PhotoStimVolumeController < handle
                 triggerComplete = isnumeric(relativeCount) && isscalar(relativeCount) && ...
                     isfinite(relativeCount) && relativeCount >= obj.completionTriggerTarget;
                 if triggerComplete && samplesComplete
-                    obj.captureValidationFrames();
                     obj.completed = true;
                     obj.stop();
                 end

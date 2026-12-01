@@ -10,13 +10,30 @@ if ~isfield(options,'pattern'), options.pattern = 'stripes'; end
 if ~isfield(options,'checkerSizePixels'), options.checkerSizePixels = 100; end
 if ~isfield(options,'frameStartOffsetS'), options.frameStartOffsetS = 0; end
 if ~isfield(options,'aomOpticalDelayS'), options.aomOpticalDelayS = 1e-6; end
+if ~isfield(options,'linePeriodCorrectionS'), options.linePeriodCorrectionS = 0; end
+if ~isfield(options,'framePeriodCorrectionS'), options.framePeriodCorrectionS = 0; end
+if ~isfield(options,'triggerSlot'), options.triggerSlot = 1; end
 
-timing = capturePhotoStimVolumeTiming(hSI, options.sampleRateHz);
+if isstruct(hSI)
+    timing = hSI;
+    timing.sampleRateHz = options.sampleRateHz;
+else
+    timing = capturePhotoStimVolumeTiming(hSI, options.sampleRateHz);
+end
+timing.linePeriodS = timing.linePeriodS + options.linePeriodCorrectionS;
+timing.framePeriodS = timing.framePeriodS + options.framePeriodCorrectionS;
+timing.volumeDurationS = timing.framesPerVolume * timing.framePeriodS;
+assert(all(isfinite([timing.linePeriodS timing.framePeriodS])) && ...
+    timing.linePeriodS > 0 && timing.framePeriodS >= timing.linesPerFrame * timing.linePeriodS, ...
+    'Corrected raster timing must fit within the frame period.');
 assert(~timing.mroiEnable, 'The first placeholder generator supports full-field imaging only.');
 assert(timing.pixelsPerLine == 512 && timing.linesPerFrame == 512, ...
     'The first placeholder generator requires a 512x512 frame.');
 assert(timing.framesPerVolume >= 1 && timing.framesPerVolume == round(timing.framesPerVolume), ...
     'Invalid frames-per-volume value.');
+validateattributes(options.triggerSlot,{'numeric'},{'scalar','integer','>=',1,'<=',timing.framesPerVolume});
+leadingFrames = mod(1-options.triggerSlot,timing.framesPerVolume);
+leadingTimeS = leadingFrames*timing.framePeriodS;
 assert(options.offGuardS >= 0 && options.offGuardS < timing.volumeDurationS, ...
     'offGuardS must be shorter than one volume.');
 pattern = lower(char(options.pattern));
@@ -47,28 +64,27 @@ assert(options.offGuardS + options.aomOpticalDelayS < timing.volumeDurationS, ..
 % precede the clean-frame boundary by both the configured guard and the AOM
 % optical delay.
 windowDurationS = timing.volumeDurationS - options.offGuardS - options.aomOpticalDelayS;
-windowSamples = max(1, floor(windowDurationS * timing.sampleRateHz));
-oneVolumeSamples = max(1,round(timing.volumeDurationS * timing.sampleRateHz));
-oneVolumeWaveform = false(windowSamples,1);
-binCounts = scanimage.util.computeresscanmask( ...
-    timing.scannerFrequencyHz, timing.sampleRateHz, ...
-    timing.fillFractionSpatial, timing.pixelsPerLine);
-
-lineSamples = timing.linePeriodS * timing.sampleRateHz;
-assert(lineSamples > 0, 'Invalid line period.');
+windowSamples = floor(windowDurationS * timing.sampleRateHz);
+pulseStarts = cell(timing.linesPerFrame,timing.framesPerVolume);
+pulseStops = pulseStarts;
+binCounts = double(timing.acquisitionMask(:));
+assert(numel(binCounts) == timing.pixelsPerLine && all(isfinite(binCounts) & binCounts >= 0) ...
+    && sum(binCounts) > 0 && isfinite(timing.sampleRateAcq) && timing.sampleRateAcq > 0, ...
+    'ScanImage acquisition pixel mask is unavailable for the current geometry.');
+pixelEdgesS = [0; cumsum(binCounts)] / timing.sampleRateAcq;
 triggerHoldOffS = timing.triggerHoldOff / timing.stateMachineLoopRate;
-scanOffsetS = triggerHoldOffS + timing.linePhase + options.frameStartOffsetS - ...
-    options.aomOpticalDelayS;
+% frameStartOffsetS bridges the DO trigger to the first FPGA period edge.
+% FPGA holdoff already contains linePhase and the acquisition window delay.
+scanOffsetS = triggerHoldOffS + options.frameStartOffsetS - options.aomOpticalDelayS;
 offsetSamples = round(scanOffsetS * timing.sampleRateHz);
 frameSamples = round(timing.framePeriodS * timing.sampleRateHz);
+x = 0:(timing.pixelsPerLine-1);
 for frameIdx = 1:timing.framesPerVolume
     for lineIdx = 1:timing.linesPerFrame
         % Derive each line boundary from absolute time. This avoids applying
         % a rounded line length repeatedly and accumulating phase error.
-        lineStart = round(((frameIdx-1) * timing.framePeriodS + ...
-            (lineIdx-1) * timing.linePeriodS) * timing.sampleRateHz);
-        if lineStart >= windowSamples, continue; end
-        x = 0:(timing.pixelsPerLine-1);
+        lineStartS = (frameIdx-1) * timing.framePeriodS + ...
+            (lineIdx-1) * timing.linePeriodS + scanOffsetS;
         if strcmp(pattern,'allhigh')
             lineMask = true(1,timing.pixelsPerLine);
         elseif strcmp(pattern,'checkerboard')
@@ -86,29 +102,14 @@ for frameIdx = 1:timing.framesPerVolume
         end
         reverseLine = timing.bidirectional && xor(timing.reverseLineRead, ...
             ~mod(lineIdx,2));
-        dwell = binCounts(:);
+        edgesS = pixelEdgesS;
         if reverseLine
             lineMask = fliplr(lineMask);
-            dwell = flipud(dwell);
+            edgesS = pixelEdgesS(end) - flipud(pixelEdgesS);
         end
-        lineMask = lineMask(:);
-        lineTTL = repelem(lineMask, dwell);
-        lineTTL = logical(lineTTL(:));
-        lineSpan = max(0, round(lineSamples));
-        if numel(lineTTL) > lineSpan
-            error('Pixel allocation exceeds the physical line period.');
-        end
-        preBlank = floor((lineSpan - numel(lineTTL))/2);
-        first = lineStart + preBlank + offsetSamples + 1;
-        last = first + numel(lineTTL) - 1;
-        lineEnd = lineStart + lineSpan;
-        lo = max([first, lineStart + 1, 1]);
-        hi = min([last, lineEnd, windowSamples]);
-        if lo <= hi
-            sourceLo = lo - first + 1;
-            sourceHi = hi - first + 1;
-            oneVolumeWaveform(lo:hi) = lineTTL(sourceLo:sourceHi);
-        end
+        transitions = diff([false lineMask false]);
+        pulseStarts{lineIdx,frameIdx} = lineStartS + edgesS(transitions > 0);
+        pulseStops{lineIdx,frameIdx} = lineStartS + edgesS(transitions < 0);
     end
 end
 
@@ -117,18 +118,24 @@ end
 % intentionally irrelevant because the output task is non-retriggerable.
 scheduleSpacing = max(1,round(options.everyNthVolume));
 recordVolumes = max(1,round(options.recordVolumes));
-stimVolume = [oneVolumeWaveform; false(oneVolumeSamples-windowSamples,1)];
+starts = vertcat(pulseStarts{:});
+stops = vertcat(pulseStops{:});
 if strcmp(pattern,'constant_high_test')
     % Bench-only scope test. This intentionally ignores scanner blanking
     % and line timing. Use only with laser/PMTs off. Preserve the complete
     % scheduled volume span and leave the normal off guard at its end.
-    stimVolume = [true(windowSamples,1); false(oneVolumeSamples-windowSamples,1)];
+    starts = 0;
+    stops = windowDurationS;
 end
-waveform = false(oneVolumeSamples*recordVolumes,1);
-for volumeIdx = 1:recordVolumes
-    if mod(volumeIdx-1,scheduleSpacing) == 0
-        first = (volumeIdx-1)*oneVolumeSamples + 1;
-        waveform(first:first+oneVolumeSamples-1) = stimVolume;
+waveform = false(round((leadingTimeS+timing.volumeDurationS*recordVolumes)*timing.sampleRateHz),1);
+for volumeIdx = 1:scheduleSpacing:recordVolumes
+    volumeStartS = leadingTimeS+(volumeIdx-1)*timing.volumeDurationS;
+    first = max(ceil(volumeStartS*timing.sampleRateHz), ...
+        round((volumeStartS+starts)*timing.sampleRateHz))+1;
+    last = min([numel(waveform)-1, floor((volumeStartS+windowDurationS)*timing.sampleRateHz)]);
+    last = min(last,round((volumeStartS+stops)*timing.sampleRateHz));
+    for pulse = 1:numel(first)
+        waveform(first(pulse):last(pulse)) = true;
     end
 end
 
@@ -153,7 +160,13 @@ timing.everyNthVolume = options.everyNthVolume;
 timing.retriggerable = false;
 timing.divideBy = timing.framesPerVolume;
 timing.binCounts = binCounts;
-timing.waveformVersion = ['pattern-' pattern '-v1'];
+timing.pixelEdgesS = pixelEdgesS;
+timing.linePeriodCorrectionS = options.linePeriodCorrectionS;
+timing.framePeriodCorrectionS = options.framePeriodCorrectionS;
+timing.triggerSlot = options.triggerSlot;
+timing.leadingFrames = leadingFrames;
+timing.leadingTimeS = leadingTimeS;
+timing.waveformVersion = ['pattern-' pattern '-v2'];
 timing.waveformHighSamples = nnz(waveform);
 timing.waveformLowSamples = numel(waveform) - nnz(waveform);
 end

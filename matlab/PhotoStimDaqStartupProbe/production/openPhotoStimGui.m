@@ -54,6 +54,8 @@ ui.arm = uicontrol(hFig,'Style','pushbutton','String','ARM', ...
     'Tag','PhotoStimGuiArm','Position',[420 672 90 30],'Callback',@armCallback);
 ui.stop = uicontrol(hFig,'Style','pushbutton','String','STOP', ...
     'Tag','PhotoStimGuiStop','Position',[520 672 90 30],'Callback',@stopCallback);
+uicontrol(hFig,'Style','pushbutton','String','CALIBRATE', ...
+    'Position',[410 601 130 29],'Callback',@calibrateCallback);
 ui.statusText = uicontrol(hFig,'Style','text','String','Not prepared', ...
     'HorizontalAlignment','left','Position',[620 672 470 28]);
 
@@ -110,6 +112,9 @@ ui.timer = timer('ExecutionMode','fixedSpacing','Period',0.1, ...
 lastPlaneCheck = -Inf;
 lastLoggedCompletionCount = NaN;
 lastValidationVersion = 0;
+calibration = struct('frameStartOffsetS',0,'framePeriodCorrectionS',0, ...
+    'linePeriodCorrectionS',0,'triggerSlot',1);
+startingGrab = false;
 guidata(hFig,ui);
 start(ui.timer);
 refreshStatus();
@@ -142,8 +147,11 @@ end
             addLog(sprintf('%s  PREP button pressed (%s, %s)', ...
                 datestr(now,'HH:MM:SS.FFF'),getScheduleLabel(everyNthVolume), ...
                 getPatternLabel(pattern)));
-            s=photoStimPrep(durationS,struct('everyNthVolume',everyNthVolume, ...
-                'pattern',pattern,'checkerSizePixels',100));
+            options=calibration;
+            options.everyNthVolume=everyNthVolume;
+            options.pattern=pattern;
+            options.checkerSizePixels=100;
+            s=photoStimPrep(durationS,options);
             updatePreview(s);
             addLog(sprintf('%s  PREP requested: %.6g s -> %d volumes, every %d, %s', ...
                 datestr(now,'HH:MM:SS.FFF'),durationS,s.requestedVolumes,everyNthVolume, ...
@@ -152,6 +160,87 @@ end
             addLog(['PREP ERROR: ' ME.message]);
             set(ui.statusText,'String',['PREP error: ' ME.message]);
         end
+    end
+
+    function calibrateCallback(~,~)
+        action=questdlg('Prepare and arm the center strip before a calibration Grab. Use a short, logged acquisition on a uniform fluorescent target.', ...
+            'Center strip calibration','Start Grab','Analyze TIFF','Edit timing','Analyze TIFF');
+        try
+            switch action
+                case 'Start Grab'
+                    assert(strcmpi(hSI.acqState,'idle'),'ScanImage must be idle.');
+                    s=photoStimStatus();
+                    assert(s.armed && strcmp(s.pattern,'center_strip_frames_1_3_5'), ...
+                        'Prepare and arm the center strip first.');
+                    assert(isequal(double(hSI.hChannels.loggingEnable),1), ...
+                        'Enable logging for this calibration Grab.');
+                    t=photoStimVolumeController.timing;
+                    volumesNeeded=t.recordVolumes+(t.leadingFrames>0);
+                    assert(hSI.hStackManager.actualNumVolumes >= volumesNeeded, ...
+                        'Set ScanImage to at least %d volumes for the prepared record.',volumesNeeded);
+                    global hSICtl
+                    assert(isa(hSICtl,'scanimage.SIController'),'ScanImage controls are unavailable.');
+                    startingGrab=true;
+                    resetGuard=onCleanup(@endGrabCallback); %#ok<NASGU>
+                    hSICtl.grabButton();
+                    addLog('Calibration Grab requested via ScanImage controls');
+                case 'Analyze TIFF'
+                    assert(strcmpi(hSI.acqState,'idle'),'Wait for Grab and TIFF logging to finish.');
+                    assert(~isempty(photoStimVolumeController) && ...
+                        strcmp(photoStimVolumeController.pattern,'center_strip_frames_1_3_5'), ...
+                        'Prepare the calibration pattern to capture its ScanImage geometry.');
+                    [file,folder]=uigetfile('*.tif','Select original single-channel ScanImage TIFF');
+                    if isequal(file,0), return, end
+                    fields=inputdlg({'First TIFF page','Last TIFF page','Acquired frame at the DO start edge'}, ...
+                        'Calibration interval',1,{'1','',''});
+                    if isempty(fields), return, end
+                    values=str2double(fields);
+                    t=photoStimVolumeController.timing;
+                    fit=measurePhotoStimCenterStrip(fullfile(folder,file),values(1:2),values(3),t);
+                    expected=intersect([1 3 5],1:t.framesPerVolume);
+                    summary=sprintf(['Offset correction %+.3f us\nFrame period correction %+.3f us\n' ...
+                        'Line period correction %+.3f ns\nFit residual %.3f us\n' ...
+                        'Trigger slot %d (configured %d)\nDetected slots %s (expected %s)'], ...
+                        1e6*fit.offsetDeltaS,1e6*fit.frameDeltaS,1e9*fit.lineDeltaS, ...
+                        1e6*fit.fitResidualS,fit.triggerSlot,t.triggerSlot, ...
+                        mat2str(fit.activeSlots),mat2str(expected));
+                    if fit.triggerSlot~=t.triggerSlot || ~isequal(fit.activeSlots,expected) || fit.fitResidualS>1e-6
+                        warndlg(summary,'Calibration requires trigger verification');
+                        return
+                    end
+                    response=questdlg(summary,'Use timing for next PREP?', ...
+                        'Use for next PREP','Cancel','Cancel');
+                    if strcmp(response,'Use for next PREP')
+                        calibration.frameStartOffsetS=t.frameStartOffsetS+fit.offsetDeltaS;
+                        calibration.framePeriodCorrectionS=t.framePeriodCorrectionS+fit.frameDeltaS;
+                        calibration.linePeriodCorrectionS=t.linePeriodCorrectionS+fit.lineDeltaS;
+                        addLog('Calibration timing saved for next PREP');
+                    end
+                case 'Edit timing'
+                    fields=inputdlg({'Trigger-to-first period edge (us)','Frame period correction (us)', ...
+                        'Line period correction (ns)','Acquired slot at DO trigger'},'Timing for next PREP',1, ...
+                        {num2str(1e6*calibration.frameStartOffsetS), ...
+                        num2str(1e6*calibration.framePeriodCorrectionS), ...
+                        num2str(1e9*calibration.linePeriodCorrectionS),num2str(calibration.triggerSlot)});
+                    if isempty(fields), return, end
+                    values=str2double(fields);
+                    assert(all(isfinite(values)),'Enter finite timing values and a trigger slot.');
+                    validateattributes(values(4),{'numeric'},{'integer','>=',1, ...
+                        '<=',hSI.hStackManager.numFramesPerVolumeWithFlyback});
+                    calibration.frameStartOffsetS=values(1)*1e-6;
+                    calibration.framePeriodCorrectionS=values(2)*1e-6;
+                    calibration.linePeriodCorrectionS=values(3)*1e-9;
+                    calibration.triggerSlot=values(4);
+                    addLog('Timing overrides saved for next PREP');
+            end
+        catch ME
+            addLog(['CALIBRATION ERROR: ' ME.message]);
+            errordlg(ME.message,'PhotoStim calibration');
+        end
+    end
+
+    function endGrabCallback()
+        startingGrab=false;
     end
 
     function resetCounterCallback(~,~)
@@ -217,7 +306,7 @@ end
     end
 
     function refreshStatus(varargin)
-        if ~ishandle(hFig), return, end
+        if ~ishandle(hFig) || startingGrab, return, end
         ui=guidata(hFig);
         try
             if now*86400-lastPlaneCheck >= 1
@@ -472,6 +561,8 @@ end
         volumeMs=t.volumeDurationS*1000;
         totalMs=n/sampleRate*1000;
         frameMs=t.framePeriodS*1000;
+        leadingMs=0;
+        if isfield(t,'leadingTimeS'), leadingMs=t.leadingTimeS*1000; end
         hold(ui.waveAxes,'on');
         internalFrameStarts=frameMs:frameMs:(totalMs-frameMs/2);
         if isempty(internalFrameStarts)
@@ -487,9 +578,11 @@ end
         else
             windowMs=min(numel(w),volumeSamples)/sampleRate*1000;
         end
-        ui.guardMarker=plot(ui.waveAxes,[windowMs windowMs],[-0.1 1.1], ...
+        guardMs=leadingMs+windowMs;
+        ui.guardMarker=plot(ui.waveAxes,[guardMs guardMs],[-0.1 1.1], ...
             'Color',[0.9 0.55 0.05],'LineStyle',':','LineWidth',1.3);
-        volumeStarts=volumeMs:volumeMs:(totalMs-volumeMs/2);
+        volumeStarts=leadingMs+(0:recordVolumes-1)*volumeMs;
+        volumeStarts=volumeStarts(volumeStarts>0);
         xv=repmat(volumeStarts,2,1);
         yv=repmat([-0.1;1.1],1,numel(volumeStarts));
         ui.volumeMarker=plot(ui.waveAxes,xv,yv, ...
@@ -504,50 +597,20 @@ end
     end
 
     function mask=buildEffectivePreviewMask(t,p,l,frameIdx)
-        % Reconstruct the physically representable pixel mask from the
-        % actual 1 MHz TTL samples used by the waveform builder.
-        if nargin < 4, frameIdx=1; end
         mask=false(l,p);
-        if ~isfield(t,'binCounts') || isempty(t.binCounts), return, end
-        bins=t.binCounts(:);
-        sr=photoStimVolumeController.sampleRateHz;
-        pixelEdges=asin(linspace(-t.fillFractionSpatial,t.fillFractionSpatial,p+1)) / ...
-            (2*pi*t.scannerFrequencyHz) * sr;
-        pixelEdges=pixelEdges-pixelEdges(1);
-        pixelCenters=0.5*(pixelEdges(1:end-1)+pixelEdges(2:end));
-        pixelSampleIndex=round(pixelCenters)+1;
+        if ~isfield(t,'pixelEdgesS'), return, end
+        w=photoStimVolumeController.waveform;
+        centers=(t.pixelEdgesS(1:end-1)+t.pixelEdgesS(2:end))/2;
         for lineIdx=1:l
-            x=0:(p-1);
-            if strcmpi(photoStimVolumeController.pattern,'allhigh') || ...
-                    strcmpi(photoStimVolumeController.pattern,'constant_high_test')
-                scanMask=true(1,p);
-            elseif strcmpi(photoStimVolumeController.pattern,'checkerboard')
-                scanMask=mod(floor(x/photoStimVolumeController.checkerSizePixels) + ...
-                    floor((lineIdx-1)/photoStimVolumeController.checkerSizePixels),2)==0;
-            elseif strcmpi(photoStimVolumeController.pattern,'center_strip_frames_1_3_5')
-                scanMask=false(1,p);
-                if any(frameIdx == [1 3 5])
-                    stripStart=floor((p-100)/2)+1;
-                    scanMask(stripStart:stripStart+99)=true;
-                end
-            else
-                lineHigh=mod(floor((lineIdx-1)/photoStimVolumeController.lineBlockSize),2)==0;
-                scanMask=repmat(lineHigh,1,p);
+            sweepCenters=centers;
+            if t.bidirectional && xor(t.reverseLineRead,~mod(lineIdx,2))
+                sweepCenters=t.pixelEdgesS(end)-centers;
             end
-            reverseLine=t.bidirectional && xor(t.reverseLineRead,~mod(lineIdx,2));
-            dwell=bins;
-            if reverseLine
-                scanMask=fliplr(scanMask);
-                dwell=flipud(dwell);
-            end
-            activeTTL=repelem(scanMask(:),dwell);
-            valid= pixelSampleIndex >= 1 & pixelSampleIndex <= numel(activeTTL);
-            sampled=false(1,p);
-            sampled(valid)=activeTTL(pixelSampleIndex(valid));
-            if reverseLine
-                sampled=fliplr(sampled);
-            end
-            mask(lineIdx,:)=sampled;
+            lineStart=t.leadingTimeS+(frameIdx-1)*t.framePeriodS+ ...
+                (lineIdx-1)*t.linePeriodS+t.scanOffsetS;
+            indices=floor((lineStart+sweepCenters)*t.sampleRateHz)+1;
+            valid=indices>=1 & indices<=numel(w);
+            mask(lineIdx,valid)=w(indices(valid));
         end
     end
 
