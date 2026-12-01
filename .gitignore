@@ -1,2 +1,6 @@
 # ScanImage generates machine/version-specific configuration state here.
 config/ConfigData/
+
+# Local Python diagnostic bytecode.
+__pycache__/
+*.pyc
