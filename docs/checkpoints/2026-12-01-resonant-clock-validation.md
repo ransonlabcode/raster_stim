@@ -36,3 +36,32 @@ final.
 
 The reproducible analysis is
 `matlab/PhotoStimDaqStartupProbe/diagnostics/analyze_resonant_clock50.py`.
+
+## Independent repeat
+
+A second 53-volume acquisition was run with the identical waveform buffer.
+The buffers were byte-for-byte identical and all 150 expected stimulated
+frames were again detected. The fitted displacement was `-0.00012
+pixels/frame`; the median strip center was `256.81` pixels at both the start
+and end of the stimulated record.
+
+Together, the two runs indicate that the resonant-clock implementation has
+stable stimulation timing over time. The remaining visible error is therefore
+primarily an alignment problem rather than cumulative clock drift.
+
+## Remaining alignment work
+
+The line-to-line phase is not yet fully corrected. The next calibration should
+separate:
+
+1. a single global frame-start delay, covering the frame trigger, FPGA
+   holdoff, cable delay, and AOM optical delay; and
+2. a line-phase correction, covering the relationship between the resonant
+   half-cycle and ScanImage's image-line origin.
+
+If the residual error is constant across all lines and frames, adjusting the
+global start delay is sufficient. If the error changes systematically within
+each frame or alternates between forward and reverse lines, a separate
+line-phase/reversal correction is required. The resonant clock should remain
+unchanged while making that calibration so spatial alignment is not confused
+with long-term synchronization.
