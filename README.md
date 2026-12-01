@@ -19,6 +19,10 @@ This code is intended for commissioning with the laser and PMTs disabled. It doe
 
 ```text
 matlab/PhotoStimDaqStartupProbe/   MATLAB controller, GUI, waveform, and test files
+matlab_udp/                        Authenticated MATLAB UDP evaluator
+startup/startSIWithUdpEval.m       ScanImage startup entry point
+config/Machine_Data_File_PhotoStimulation.m
+                                   Photostimulation machine data file
 examples/                          Example MDF with the DAQ shutter disabled
 ```
 
@@ -39,12 +43,17 @@ Verify these terminals and the physical PFI11 wiring against the local hardware 
 
 ## Installation
 
-1. Add the package directory to the MATLAB path:
+1. Use the repository startup script to add the required paths, load the
+   repository MDF, and start the GUI/listeners:
 
-   ```matlab
-   addpath('C:\Code\raster_stim\matlab\PhotoStimDaqStartupProbe');
-   savepath;
+   ```text
+   "C:\Program Files\MATLAB\R2019b\bin\matlab.exe" -r "run('C:\Code\raster_stim\startup\startSIWithUdpEval.m')"
    ```
+
+   The script adds the repository's `matlab_udp` and
+   `matlab/PhotoStimDaqStartupProbe` directories. It retains the separate
+   `C:\Code\siListen` path only for legacy ScanImage helper functions
+   (`siListener`, `zfocus`, and `setBeamCalibration`).
 
 2. Ensure the ScanImage source tree is already on the MATLAB path. The code calls:
 
@@ -55,22 +64,16 @@ Verify these terminals and the physical PFI11 wiring against the local hardware 
 
 3. Review the example MDF before using it. The included example disables the ScanImage DAQ shutter to avoid the known shared-resource conflict between the shutter task on `PXI1Slot4/PFI12` and the hardware-timed digital output task on `PXI1Slot4/port0/line7`.
 
-4. Use a local startup script to add the package path and open the GUI after ScanImage has loaded. For example:
-
-   ```matlab
-   addpath('C:\Code\raster_stim\matlab\PhotoStimDaqStartupProbe');
-   startPhotoStimGui(hSI);
-   ```
-
-5. For remote MATLAB control, start the authenticated UDP evaluator separately and keep its token private.
+4. The repository startup script opens the GUI and starts the authenticated
+   UDP evaluator on port 5012. The main evaluator runs on port 5010; keep its
+   token private.
 
 ## Basic workflow
 
 With laser and PMTs off:
 
 ```matlab
-addpath('C:\Code\raster_stim\matlab\PhotoStimDaqStartupProbe');
-startPhotoStimGui(hSI);
+% The startup command above performs this setup automatically.
 ```
 
 In the GUI:

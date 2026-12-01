@@ -8,7 +8,7 @@ photostimulation path.
 Start from the running ScanImage MATLAB session:
 
 ```matlab
-addpath('C:\Code\PhotoStimDaqStartupProbe');
+addpath('C:\Code\raster_stim\matlab\PhotoStimDaqStartupProbe');
 startPhotoStimListener(5012);
 ```
 
