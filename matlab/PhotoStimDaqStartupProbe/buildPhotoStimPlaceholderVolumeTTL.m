@@ -5,6 +5,7 @@ if ~isfield(options,'sampleRateHz'), options.sampleRateHz = 1e6; end
 if ~isfield(options,'offGuardS'), options.offGuardS = 0.010; end
 if ~isfield(options,'lineBlockSize'), options.lineBlockSize = 10; end
 if ~isfield(options,'everyNthVolume'), options.everyNthVolume = 1; end
+if ~isfield(options,'recordVolumes'), options.recordVolumes = 1; end
 if ~isfield(options,'pattern'), options.pattern = 'stripes'; end
 if ~isfield(options,'checkerSizePixels'), options.checkerSizePixels = 100; end
 
@@ -66,30 +67,38 @@ for frameIdx = 1:timing.framesPerVolume
     end
 end
 
-% The frame divider always produces one trigger per volume. For an
-% every-other-volume schedule, keep the same divider and make the finite
-% output record span two volumes: the first contains stimulation and the
-% remaining volume is explicitly low. This matches the FastZ scheduling
-% model while keeping a guard before the next accepted trigger.
-scheduleVolumes = max(1,round(options.everyNthVolume));
+% Build one continuous finite record for the complete requested duration.
+% The first volume starts on the hardware trigger; later volume edges are
+% intentionally irrelevant because the output task is non-retriggerable.
+scheduleSpacing = max(1,round(options.everyNthVolume));
+recordVolumes = max(1,round(options.recordVolumes));
+stimVolume = [oneVolumeWaveform; false(oneVolumeSamples-windowSamples,1)];
 if strcmp(pattern,'constant_high_test')
-    % Bench-only scope test. This intentionally ignores scanner blanking,
-    % line timing, and the normal low guard. Use only with laser/PMTs off.
-    waveform = true(windowSamples*scheduleVolumes,1);
-else
-    waveform = [oneVolumeWaveform; false(oneVolumeSamples*(scheduleVolumes-1),1)];
+    % Bench-only scope test. This intentionally ignores scanner blanking
+    % and line timing. Use only with laser/PMTs off. Preserve the complete
+    % scheduled volume span and leave the normal off guard at its end.
+    stimVolume = [true(windowSamples,1); false(oneVolumeSamples-windowSamples,1)];
+end
+waveform = false(oneVolumeSamples*recordVolumes,1);
+for volumeIdx = 1:recordVolumes
+    if mod(volumeIdx-1,scheduleSpacing) == 0
+        first = (volumeIdx-1)*oneVolumeSamples + 1;
+        waveform(first:first+oneVolumeSamples-1) = stimVolume;
+    end
 end
 
 timing.offGuardS = options.offGuardS;
 timing.singleVolumeWindowDurationS = windowSamples / timing.sampleRateHz;
 timing.singleVolumeWindowSamples = windowSamples;
-timing.scheduleVolumes = scheduleVolumes;
+timing.scheduleVolumes = recordVolumes;
+timing.recordVolumes = recordVolumes;
 timing.windowDurationS = numel(waveform) / timing.sampleRateHz;
 timing.windowSamples = numel(waveform);
 timing.lineBlockSize = options.lineBlockSize;
 timing.pattern = pattern;
 timing.checkerSizePixels = options.checkerSizePixels;
 timing.everyNthVolume = options.everyNthVolume;
+timing.retriggerable = false;
 timing.divideBy = timing.framesPerVolume;
 timing.binCounts = binCounts;
 timing.waveformVersion = ['pattern-' pattern '-v1'];

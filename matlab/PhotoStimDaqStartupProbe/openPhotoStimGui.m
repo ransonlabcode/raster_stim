@@ -21,7 +21,7 @@ global photoStimVolumeController
 hFig = figure('Name','PhotoStimulation Volume Controller', ...
     'Tag','PhotoStimVolumeGUI','NumberTitle','off','MenuBar','none', ...
     'ToolBar','figure','HandleVisibility','callback', ...
-    'Position',[80 80 1120 720], 'CloseRequestFcn',@closeGui);
+    'Position',[80 80 1650 720], 'CloseRequestFcn',@closeGui);
 
 % Controls and action history.
 uicontrol(hFig,'Style','text','String','Stimulation duration (s)', ...
@@ -38,6 +38,12 @@ uicontrol(hFig,'Style','text','String','Spatial pattern', ...
 ui.pattern = uicontrol(hFig,'Style','popupmenu', ...
     'String',{'Stripes','Checkerboard (100 px)','All high','TEST: constant high'},'Value',1, ...
     'Tag','PhotoStimGuiPattern','BackgroundColor','white','Position',[175 603 170 25]);
+uicontrol(hFig,'Style','text','String','Output mode', ...
+    'HorizontalAlignment','left','Position',[20 570 150 22]);
+ui.outputMode = uicontrol(hFig,'Style','popupmenu', ...
+    'String',{'Imaging: constant high','Stimulation: waveform'},'Value',2, ...
+    'Tag','PhotoStimGuiOutputMode','BackgroundColor','white','Position',[175 569 190 25], ...
+    'Callback',@outputModeCallback);
 ui.resetCounter = uicontrol(hFig,'Style','pushbutton','String','RESET COUNTER', ...
     'Tag','PhotoStimGuiResetCounter','Position',[320 634 130 30], ...
     'Callback',@resetCounterCallback);
@@ -53,11 +59,11 @@ ui.statusText = uicontrol(hFig,'Style','text','String','Not prepared', ...
 ui.infoPanel = uipanel(hFig,'Title','Status','Units','pixels', ...
     'Position',[20 420 550 145], ...
     'BackgroundColor','white');
-infoCount = 18;
+infoCount = 20;
 ui.infoLabels = gobjects(infoCount,1);
 for k=1:infoCount
-    col = 1 + (k > 8);
-    row = mod(k-1,9);
+    col = 1 + (k > 10);
+    row = mod(k-1,10);
     x = 8 + (col-1)*270;
     y = 116 - row*13;
     ui.infoLabels(k) = uicontrol(ui.infoPanel,'Style','text','Units','pixels', ...
@@ -82,6 +88,13 @@ ui.frameImage = imagesc(ui.frameAxes,false(512,512));
 colormap(ui.frameAxes,[0 0 0; 1 0.7 0]);
 axis(ui.frameAxes,'image');
 
+ui.observedAxes = axes('Parent',hFig,'Units','pixels','Position',[1100 80 500 570]);
+title(ui.observedAxes,'Observed rolling average (after stimulation)');
+axis(ui.observedAxes,'image');
+ui.observedImage = imagesc(ui.observedAxes,zeros(512,512));
+axis(ui.observedAxes,'image','off');
+colormap(ui.observedAxes,gray(256));
+
 ui.waveAxes = axes('Parent',hFig,'Units','pixels','Position',[20 80 550 330]);
 title(ui.waveAxes,'Generated TTL preview');
 xlabel(ui.waveAxes,'time (ms)'); ylabel(ui.waveAxes,'TTL');
@@ -95,6 +108,7 @@ ui.timer = timer('ExecutionMode','fixedSpacing','Period',0.1, ...
     'BusyMode','drop','TimerFcn',@refreshStatus);
 lastPlaneCheck = -Inf;
 lastLoggedCompletionCount = NaN;
+lastValidationVersion = 0;
 guidata(hFig,ui);
 start(ui.timer);
 refreshStatus();
@@ -177,6 +191,29 @@ end
         end
     end
 
+    function outputModeCallback(~,~)
+        ui=guidata(hFig);
+        value=get(ui.outputMode,'Value');
+        mode='stimulation';
+        if value == 1, mode='imaging'; end
+        try
+            s=photoStimSetOutputMode(mode);
+            addLog(sprintf('%s  OUTPUT MODE: %s',datestr(now,'HH:MM:SS.FFF'),mode));
+            set(ui.prep,'Enable',onOff(strcmp(mode,'stimulation')));
+            set(ui.arm,'Enable',onOff(strcmp(mode,'stimulation')));
+            updateStatusFields(s);
+        catch ME
+            addLog(['OUTPUT MODE ERROR: ' ME.message]);
+            set(ui.statusText,'String',['Output mode error: ' ME.message]);
+            try
+                s=photoStimStatus();
+                set(ui.outputMode,'Value',1+strcmp(s.outputMode,'stimulation'));
+            catch
+                set(ui.outputMode,'Value',2);
+            end
+        end
+    end
+
     function refreshStatus(varargin)
         if ~ishandle(hFig), return, end
         ui=guidata(hFig);
@@ -194,6 +231,11 @@ end
             end
             s=photoStimStatus();
             updateStatusFields(s);
+            if isfield(s,'validationReady') && s.validationReady && ...
+                    s.validationVersion ~= lastValidationVersion
+                updateObservedPreview(photoStimVolumeController.getValidationFrames(),s);
+                lastValidationVersion=s.validationVersion;
+            end
             if isfield(s,'completed') && s.completed && ...
                     (~isfinite(lastLoggedCompletionCount) || ...
                     s.volumeTriggerCount ~= lastLoggedCompletionCount)
@@ -208,11 +250,19 @@ end
 
     function updateStatusFields(s)
         ui=guidata(hFig);
-        state=sprintf('prepared=%d  armed=%d  volumeCount=%s  target=%s', ...
+        if isfield(s,'outputMode')
+            set(ui.outputMode,'Value',1+strcmp(s.outputMode,'stimulation'));
+            set(ui.prep,'Enable',onOff(strcmp(s.outputMode,'stimulation')));
+            set(ui.arm,'Enable',onOff(strcmp(s.outputMode,'stimulation')));
+        end
+        state=sprintf('mode=%s  prepared=%d  armed=%d  volumeCount=%s  target=%s', ...
+            valueText(s,'outputMode'), ...
             logicalValue(s,'prepared'),logicalValue(s,'armed'), ...
             valueText(s,'volumeCount'),valueText(s,'requestedVolumes'));
         set(ui.statusText,'String',state);
-        info={sprintf('prepared: %d',logicalValue(s,'prepared')), ...
+        info={sprintf('outputMode: %s',valueText(s,'outputMode')), ...
+            sprintf('staticHigh: %d',logicalValue(s,'staticHigh')), ...
+            sprintf('prepared: %d',logicalValue(s,'prepared')), ...
             sprintf('armed: %d',logicalValue(s,'armed')), ...
             sprintf('detectedPlanes: %s',valueText(s,'detectedPlanes')), ...
             sprintf('divider: %s',valueText(s,'divideBy')), ...
@@ -237,6 +287,48 @@ end
                 set(ui.infoLabels(k),'String','');
             end
         end
+    end
+
+    function updateObservedPreview(frames,s)
+        ui=guidata(hFig);
+        cla(ui.observedAxes);
+        if isempty(frames)
+            title(ui.observedAxes,'No ScanImage display frames captured');
+            axis(ui.observedAxes,'off');
+            return
+        end
+        selected={};
+        for k=1:numel(frames)
+            if numel(frames(k).imageData) >= 1 && ...
+                    ~isempty(frames(k).imageData{1})
+                selected{end+1}=frames(k).imageData{1}; %#ok<AGROW>
+            end
+        end
+        if isempty(selected)
+            title(ui.observedAxes,'No channel-1 display frames captured');
+            axis(ui.observedAxes,'off');
+            return
+        end
+        imageSize=size(selected{1});
+        nCols=ceil(sqrt(numel(selected)));
+        nRows=ceil(numel(selected)/nCols);
+        gap=10;
+        canvas=zeros(nRows*imageSize(1)+(nRows-1)*gap, ...
+            nCols*imageSize(2)+(nCols-1)*gap,'single');
+        for k=1:numel(selected)
+            row=floor((k-1)/nCols);
+            col=mod(k-1,nCols);
+            y=(row*imageSize(1)+row*gap)+(1:imageSize(1));
+            x=(col*imageSize(2)+col*gap)+(1:imageSize(2));
+            image=selected{k};
+            if ndims(image) > 2, image=image(:,:,1); end
+            canvas(y,x)=single(image);
+        end
+        imagesc(ui.observedAxes,canvas);
+        axis(ui.observedAxes,'image','off');
+        colormap(ui.observedAxes,gray(256));
+        title(ui.observedAxes,sprintf('Observed rolling average: %d planes, version %d', ...
+            numel(selected),s.validationVersion));
     end
 
     function previewModeCallback(~,~)
@@ -330,11 +422,12 @@ end
         w=photoStimVolumeController.waveform;
         sampleRate=photoStimVolumeController.sampleRateHz;
         volumeSamples=max(1,round(t.volumeDurationS*sampleRate));
-        scheduleVolumes=max(1,round(photoStimVolumeController.everyNthVolume));
-        oneVolumeWave=false(volumeSamples,1);
-        copySamples=min(numel(w),volumeSamples);
-        oneVolumeWave(1:copySamples)=w(1:copySamples);
-        displayWaveform=[oneVolumeWave; false(volumeSamples*(scheduleVolumes-1),1)];
+        if isfield(t,'recordVolumes')
+            recordVolumes=max(1,round(t.recordVolumes));
+        else
+            recordVolumes=max(1,round(numel(w)/volumeSamples));
+        end
+        displayWaveform=w(:);
         n=numel(displayWaveform);
         tt=(0:n-1)'/sampleRate*1000;
         set(ui.waveLine,'XData',tt,'YData',double(displayWaveform));
@@ -342,7 +435,7 @@ end
             if ~isempty(h{1}), try delete(h{1}); catch, end, end
         end
         volumeMs=t.volumeDurationS*1000;
-        totalMs=scheduleVolumes*volumeMs;
+        totalMs=n/sampleRate*1000;
         frameMs=t.framePeriodS*1000;
         hold(ui.waveAxes,'on');
         internalFrameStarts=frameMs:frameMs:(totalMs-frameMs/2);
@@ -369,7 +462,7 @@ end
         uistack(ui.waveLine,'top');
         xlim(ui.waveAxes,[0 totalMs]);
         title(ui.waveAxes,sprintf('Full %d-volume schedule (%.3f ms/volume; %.3f ms frame)', ...
-            scheduleVolumes,volumeMs,frameMs));
+            recordVolumes,volumeMs,frameMs));
         hold(ui.waveAxes,'off');
         guidata(hFig,ui);
         drawnow;
@@ -457,6 +550,10 @@ end
 
 function x=logicalValue(s,name)
 if isfield(s,name), x=double(logical(s.(name))); else, x=0; end
+end
+
+function state=onOff(tf)
+if tf, state='on'; else, state='off'; end
 end
 
 function x=valueText(s,name)

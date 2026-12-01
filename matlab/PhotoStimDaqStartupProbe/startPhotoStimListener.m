@@ -1,6 +1,6 @@
 function listener = startPhotoStimListener(localPort)
 %STARTPHOTOSTIMLISTENER Localhost UDP command listener.
-% Commands: PREP, ARM, STATUS, STOP. No arbitrary MATLAB evaluation.
+% Commands: PREP, ARM, STATUS, MODE, STOP. No arbitrary MATLAB evaluation.
 if nargin < 1 || isempty(localPort), localPort = 5012; end
 global photoStimDedicatedListener
 if ~isempty(photoStimDedicatedListener)
@@ -14,7 +14,7 @@ listener = struct('port',localPort,'socket',socket,'timer',timerObj, ...
     'stop',@stopListener,'isRunning',@()strcmp(timerObj.Running,'on'));
 photoStimDedicatedListener = listener;
 fprintf('PhotoStim UDP listener listening on localhost:%d\n',localPort);
-fprintf('Commands: PREP, ARM, STATUS, STOP\n');
+fprintf('Commands: PREP, ARM, STATUS, MODE IMAGING|STIMULATION, STOP\n');
 start(timerObj);
 
     function pollSocket(~,~)
@@ -45,9 +45,17 @@ start(timerObj);
                     if ~isfinite(durationS) || durationS <= 0
                         error('PREP syntax is: PREP <durationSeconds>.');
                     end
-                    value=photoStimPrep(durationS);
+                    options=struct();
+                    if numel(parts) >= 3, options.pattern=lower(strtrim(parts{3})); end
+                    if numel(parts) >= 4, options.everyNthVolume=str2double(parts{4}); end
+                    value=photoStimPrep(durationS,options);
                 case 'ARM', value=photoStimArm();
                 case 'STATUS', value=photoStimStatus();
+                case 'MODE'
+                    if numel(parts) < 2 || ~ismember(upper(argument),{'IMAGING','STIMULATION'})
+                        error('MODE syntax is: MODE IMAGING or MODE STIMULATION.');
+                    end
+                    value=photoStimSetOutputMode(lower(argument));
                 case 'STOP', value=photoStimStop();
                 otherwise, reply=['ERROR unknown command: ' command]; return;
             end

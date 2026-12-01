@@ -27,7 +27,6 @@ shows a visible action log and status error if task creation fails.
 - Frame source: `/PXI1Slot3/PXI_Trig1`
 - Volume divider: `PXI1Slot4/ctr0`
 - Divider output: `/PXI1Slot4/Ctr0InternalOutput`
-- Physical volume-pulse output: `/PXI1Slot4/PFI11`
 - Diagnostic counter: `PXI1Slot4/ctr1`
 - Sample rate: 1 MHz
 - Default output window: volume duration minus 10 ms guard

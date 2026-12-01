@@ -5,8 +5,15 @@ classdef PhotoStimVolumeController < handle
         hDividerTask = []
         hOutputTask = []
         hMonitorTask = []
+        hStaticTask = []
         outputTaskConfigured = false
+        staticHigh = false
         completionTimer = []
+        validationTimer = []
+        validationFrames = struct('zIndex',{},'zValue',{},'frameNumber',{},'imageData',{})
+        validationReady = false
+        validationVersion = 0
+        validationError = ''
         waveform = logical.empty(0,1)
         timing = struct()
         prepared = false
@@ -15,6 +22,7 @@ classdef PhotoStimVolumeController < handle
         offGuardS = 0.010
         lineBlockSize = 10
         pattern = 'stripes'
+        outputMode = 'stimulation'
         checkerSizePixels = 100
         everyNthVolume = 1
         stimDurationS = NaN
@@ -44,14 +52,34 @@ classdef PhotoStimVolumeController < handle
         function obj = PhotoStimVolumeController(hSI)
             obj.hSI = hSI;
         end
+        function s = setOutputMode(obj, mode)
+            mode = lower(char(mode));
+            assert(ismember(mode,{'imaging','stimulation'}), ...
+                'Output mode must be imaging or stimulation.');
+            assert(~obj.armed && ~obj.prepared, ...
+                'Stop and release the current stimulation task before changing output mode.');
+            obj.deleteStaticTask();
+            obj.outputMode = mode;
+            if strcmp(mode,'imaging')
+                obj.createStaticHighTask();
+            else
+                obj.forceOutputLow();
+            end
+            s=obj.status();
+        end
         function s = prep(obj, options)
             if nargin < 2 || isempty(options), options = struct(); end
+            assert(strcmp(obj.outputMode,'stimulation'), ...
+                'PREP is unavailable in imaging mode; switch to stimulation mode first.');
             obj.stopStimTasks();
             assert(isfield(options,'stimDurationS') && isfinite(options.stimDurationS) && ...
                 options.stimDurationS > 0, ...
                 'prep requires a positive stimDurationS in seconds.');
             obj.stimDurationS = options.stimDurationS;
             obj.completed = false;
+            obj.validationReady = false;
+            obj.validationError = '';
+            obj.validationFrames = struct('zIndex',{},'zValue',{},'frameNumber',{},'imageData',{});
             obj.lastVolumeTriggerCount = 0;
             obj.lastGeneratedSamples = 0;
             if isfield(options,'sampleRateHz'), obj.sampleRateHz = options.sampleRateHz; end
@@ -60,13 +88,15 @@ classdef PhotoStimVolumeController < handle
             if isfield(options,'everyNthVolume'), obj.everyNthVolume = options.everyNthVolume; end
             if isfield(options,'pattern'), obj.pattern = lower(char(options.pattern)); end
             if isfield(options,'checkerSizePixels'), obj.checkerSizePixels = options.checkerSizePixels; end
+            previewTiming = capturePhotoStimVolumeTiming(obj.hSI,obj.sampleRateHz);
+            obj.requestedVolumes = max(1,ceil(obj.stimDurationS / previewTiming.volumeDurationS));
             buildOptions = struct('sampleRateHz',obj.sampleRateHz, ...
                 'offGuardS',obj.offGuardS,'lineBlockSize',obj.lineBlockSize, ...
                 'everyNthVolume',obj.everyNthVolume,'pattern',obj.pattern, ...
-                'checkerSizePixels',obj.checkerSizePixels);
+                'checkerSizePixels',obj.checkerSizePixels, ...
+                'recordVolumes',obj.requestedVolumes);
             [obj.waveform,obj.timing] = buildPhotoStimPlaceholderVolumeTTL(obj.hSI,buildOptions);
-            obj.requestedVolumes = max(1,ceil(obj.stimDurationS / obj.timing.volumeDurationS));
-            obj.completionTriggerTarget = obj.requestedVolumes * max(1,round(obj.everyNthVolume));
+            obj.completionTriggerTarget = 1;
             obj.lastDividerSyncTime = now;
             obj.timing.stimDurationS = obj.stimDurationS;
             obj.timing.requestedVolumes = obj.requestedVolumes;
@@ -76,7 +106,7 @@ classdef PhotoStimVolumeController < handle
             obj.timing.volumePulseTerminal = obj.volumePulseTerminal;
             obj.timing.volumePulseRouteConnected = obj.volumePulseRouteConnected;
             obj.timing.outputChannel = [obj.outputDevice '/' obj.outputChannel];
-            obj.timing.retriggerable = true;
+            obj.timing.retriggerable = false;
             obj.createTasks();
             obj.timing.volumePulseRouteConnected = obj.volumePulseRouteConnected;
             obj.prepared = true;
@@ -111,6 +141,12 @@ classdef PhotoStimVolumeController < handle
                     obj.volumeCountRunning=true;
                 end
                 obj.hOutputTask.start();
+                captureDelayS = numel(obj.waveform)/obj.sampleRateHz + 0.02;
+                captureDelayS = max(0.001,round(captureDelayS*1000)/1000);
+                obj.validationTimer = timer('ExecutionMode','singleShot', ...
+                    'StartDelay',captureDelayS, ...
+                    'TimerFcn',@(~,~)obj.captureValidationFrames());
+                start(obj.validationTimer);
                 obj.completionTimer = timer('ExecutionMode','fixedSpacing', ...
                     'Period',0.01,'BusyMode','drop', ...
                     'TimerFcn',@(~,~)obj.checkCompletion());
@@ -123,8 +159,12 @@ classdef PhotoStimVolumeController < handle
                 rethrow(ME);
             end
         end
+        function frames = getValidationFrames(obj)
+            frames=obj.validationFrames;
+        end
         function s = status(obj)
             s = struct('prepared',obj.prepared,'armed',obj.armed, ...
+                'outputMode',obj.outputMode,'staticHigh',obj.staticHigh, ...
                 'sampleRateHz',obj.sampleRateHz,'sampleCount',numel(obj.waveform), ...
                 'outputChannel',[obj.outputDevice '/' obj.outputChannel], ...
                 'counterOutput',obj.counterOutput,'volumePulseTerminal',obj.volumePulseTerminal, ...
@@ -147,6 +187,10 @@ classdef PhotoStimVolumeController < handle
                 'lineBlockSize',obj.lineBlockSize,'lastError',obj.lastError);
             s.pattern=obj.pattern;
             s.checkerSizePixels=obj.checkerSizePixels;
+            s.validationReady=obj.validationReady;
+            s.validationVersion=obj.validationVersion;
+            s.validationFrameCount=numel(obj.validationFrames);
+            s.validationError=obj.validationError;
             if obj.outputTaskConfigured && obj.armed && ~isempty(obj.hOutputTask)
                 try
                     s.generatedSamples=obj.hOutputTask.get('writeTotalSampPerChanGenerated');
@@ -176,11 +220,7 @@ classdef PhotoStimVolumeController < handle
             obj.stopStimTasks();
         end
         function n = expectedWaveformPlays(obj)
-            if ~isfinite(obj.requestedVolumes) || obj.requestedVolumes <= 0
-                n=NaN;
-            else
-                n=ceil(obj.requestedVolumes/max(1,round(obj.everyNthVolume)));
-            end
+            if ~isfinite(obj.requestedVolumes) || obj.requestedVolumes <= 0, n=NaN; else, n=1; end
         end
         function resetVolumeCounter(obj)
             assert(strcmpi(obj.hSI.acqState,'idle'), ...
@@ -240,6 +280,11 @@ classdef PhotoStimVolumeController < handle
                 try delete(obj.completionTimer); catch, end
             end
             obj.completionTimer=[];
+            if ~isempty(obj.validationTimer)
+                try stop(obj.validationTimer); catch, end
+                try delete(obj.validationTimer); catch, end
+            end
+            obj.validationTimer=[];
             for h = {obj.hOutputTask}
                 if ~isempty(h{1})
                     if obj.outputTaskConfigured && obj.armed
@@ -255,10 +300,12 @@ classdef PhotoStimVolumeController < handle
             obj.hOutputTask=[];
             obj.outputTaskConfigured=false;
             obj.prepared=false; obj.armed=false;
-            obj.forceOutputLow();
+            if ~obj.staticHigh, obj.forceOutputLow(); end
         end
         function delete(obj)
             obj.stopStimTasks();
+            obj.deleteStaticTask();
+            obj.forceOutputLow();
             obj.stopVolumeCounter();
         end
         function [changed,s] = syncDividerIfIdle(obj)
@@ -299,6 +346,7 @@ classdef PhotoStimVolumeController < handle
                 triggerComplete = isnumeric(relativeCount) && isscalar(relativeCount) && ...
                     isfinite(relativeCount) && relativeCount >= obj.completionTriggerTarget;
                 if triggerComplete && samplesComplete
+                    obj.captureValidationFrames();
                     obj.completed = true;
                     obj.stop();
                 end
@@ -309,6 +357,16 @@ classdef PhotoStimVolumeController < handle
         end
     end
     methods (Access=private)
+        function captureValidationFrames(obj)
+            try
+                obj.validationFrames=capturePhotoStimDisplayFrames(obj.hSI);
+                obj.validationReady=true;
+                obj.validationVersion=obj.validationVersion+1;
+                obj.validationError='';
+            catch ME
+                obj.validationError=ME.message;
+            end
+        end
         function createTasks(obj)
             taskMap = dabs.ni.daqmx.Task.getTaskMap();
             names = {'PhotoStim_VolumeDivider','PhotoStim_VolumeDO','PhotoStim_VolumeMonitor'};
@@ -330,7 +388,9 @@ classdef PhotoStimVolumeController < handle
                 obj.hOutputTask.cfgDigEdgeStartTrig(obj.counterOutput,'DAQmx_Val_Rising');
                 obj.hOutputTask.cfgSampClkTiming(obj.sampleRateHz,'DAQmx_Val_FiniteSamps',numel(obj.waveform));
                 obj.hOutputTask.cfgOutputBuffer(numel(obj.waveform));
-                obj.hOutputTask.set('startTrigRetriggerable',true);
+                % Play the complete requested schedule as one finite record.
+                % Later volume edges cannot extend the record.
+                obj.hOutputTask.set('startTrigRetriggerable',false);
                 obj.hOutputTask.writeDigitalData(uint8(obj.waveform)*uint8(128),inf,false);
                 obj.hOutputTask.control('DAQmx_Val_Task_Verify');
                 obj.outputTaskConfigured=true;
@@ -404,6 +464,24 @@ classdef PhotoStimVolumeController < handle
                 obj.lastError=ME.message;
                 try delete(hLow); catch, end
             end
+        end
+        function createStaticHighTask(obj)
+            taskName='PhotoStim_ImagingHigh';
+            taskMap=dabs.ni.daqmx.Task.getTaskMap();
+            if taskMap.isKey(taskName), delete(taskMap(taskName)); end
+            h=dabs.ni.daqmx.Task(taskName);
+            h.createDOChan(obj.outputDevice,obj.outputChannel);
+            h.writeDigitalData(uint8(128),inf,true);
+            obj.hStaticTask=h;
+            obj.staticHigh=true;
+        end
+        function deleteStaticTask(obj)
+            if ~isempty(obj.hStaticTask)
+                try obj.hStaticTask.abort(); catch, end
+                try delete(obj.hStaticTask); catch, end
+            end
+            obj.hStaticTask=[];
+            obj.staticHigh=false;
         end
     end
 end
