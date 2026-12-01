@@ -237,7 +237,10 @@ classdef PhotoStimVolumeController < handle
             else
                 s.generatedWaveformPlays=NaN;
             end
-            try s.outputTaskDone=obj.hOutputTask.isTaskDone(); catch, s.outputTaskDone=false; end
+            s.outputTaskDone=false;
+            if obj.outputTaskConfigured && obj.armed && ~isempty(obj.hOutputTask)
+                try s.outputTaskDone=obj.hOutputTask.isTaskDone(); catch, end
+            end
             try
                 s.volumeCount=obj.hMonitorTask.readCounterDataScalar();
                 s.volumeTriggerCount=max(0,s.volumeCount-obj.armCountBaseline);
@@ -325,7 +328,12 @@ classdef PhotoStimVolumeController < handle
                 catch
                 end
             end
-            obj.releaseTask(obj.hOutputTask);
+            % Invalidate published state before DAQmx yields to timer callbacks.
+            taskToRelease=obj.hOutputTask;
+            obj.hOutputTask=[];
+            obj.outputTaskConfigured=false;
+            obj.prepared=false; obj.armed=false;
+            obj.releaseTask(taskToRelease);
             % The volume monitor intentionally survives PREP/ARM/STOP.
             % It is owned by stopVolumeCounter/delete.
             obj.hOutputTask=[];
@@ -464,12 +472,22 @@ classdef PhotoStimVolumeController < handle
             taskName='PhotoStim_VolumeDivider';
             if taskMap.isKey(taskName), obj.releaseTask(taskMap(taskName)); end
             divideBy=fieldOr(obj.timing,'divideBy',1);
+            assert(isscalar(divideBy) && isfinite(divideBy) && ...
+                divideBy >= 1 && divideBy == round(divideBy), ...
+                'Frames per volume must be a positive integer.');
             if divideBy > 1
+                assert(divideBy >= 4, ...
+                    ['This counter requires at least two low and two high ticks. ' ...
+                    'Two- and three-frame volumes need a different divider implementation.']);
                 obj.hDividerTask=dabs.ni.daqmx.Task(taskName);
-                if divideBy == 2, lowTicks=1; highTicks=1; ...
-                else, lowTicks=divideBy-2; highTicks=2; end
+                lowTicks=divideBy-2;
+                highTicks=2;
+                % Skip the first complete volume. With no frame edges before
+                % Grab, the first rising edge is on frame N+1, then every N
+                % frames (five planes: 6, 11, 16, ...).
+                initialDelayTicks=divideBy+1;
                 obj.hDividerTask.createCOPulseChanTicks(obj.counterDevice,obj.counterID,...
-                    taskName,obj.frameClockTerminal,lowTicks,highTicks,0);
+                    taskName,obj.frameClockTerminal,lowTicks,highTicks,initialDelayTicks);
                 obj.hDividerTask.cfgImplicitTiming('DAQmx_Val_ContSamps');
                 obj.counterOutput=['/' obj.counterDevice '/Ctr' num2str(obj.counterID) 'InternalOutput'];
             else

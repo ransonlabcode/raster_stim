@@ -102,6 +102,11 @@ ui.waveAxes = axes('Parent',hFig,'Units','pixels','Position',[20 80 550 330]);
 title(ui.waveAxes,'Generated TTL preview');
 xlabel(ui.waveAxes,'time (ms)'); ylabel(ui.waveAxes,'TTL');
 ui.waveLine = plot(ui.waveAxes,NaN,NaN,'LineWidth',1);
+% These axes are previews, not interactive image viewers. Avoid MATLAB's
+% default hover/interaction callbacks surviving repeated preview updates.
+disableDefaultInteractivity(ui.frameAxes);
+disableDefaultInteractivity(ui.observedAxes);
+disableDefaultInteractivity(ui.waveAxes);
 ui.frameMarkers = [];
 ui.guardMarker = [];
 ui.volumeMarker = [];
@@ -112,8 +117,20 @@ ui.timer = timer('ExecutionMode','fixedSpacing','Period',0.1, ...
 lastPlaneCheck = -Inf;
 lastLoggedCompletionCount = NaN;
 lastValidationVersion = 0;
+lastLivePreviewTime = -Inf;
 calibration = struct('frameStartOffsetS',0,'framePeriodCorrectionS',0, ...
     'linePeriodCorrectionS',0,'triggerSlot',1);
+% Retain the timing actually used by an automated calibration run when the
+% GUI is reopened. Otherwise its next PREP would silently restore zeros.
+if ~isempty(photoStimVolumeController) && isstruct(photoStimVolumeController.timing)
+    currentTiming=photoStimVolumeController.timing;
+    timingFields=fieldnames(calibration);
+    for k=1:numel(timingFields)
+        if isfield(currentTiming,timingFields{k})
+            calibration.(timingFields{k})=currentTiming.(timingFields{k});
+        end
+    end
+end
 startingGrab = false;
 guidata(hFig,ui);
 start(ui.timer);
@@ -327,7 +344,10 @@ end
                 s=photoStimStatus();
             end
             updateStatusFields(s);
-            if ~s.validationReady && ~isempty(photoStimVolumeController)
+            if ~s.validationReady && ~isempty(photoStimVolumeController) && ...
+                    strcmpi(hSI.acqState,'grab') && s.volumeTriggerCount > 0 && ...
+                    now*86400-lastLivePreviewTime >= 0.5
+                lastLivePreviewTime=now*86400;
                 liveFrames=photoStimVolumeController.getLiveDisplayFrames();
                 if ~isempty(liveFrames)
                     updateObservedPreview(liveFrames,s,false);
@@ -394,7 +414,6 @@ end
     function updateObservedPreview(frames,s,isCompleted)
         if nargin < 3, isCompleted = logicalValue(s,'validationReady'); end
         ui=guidata(hFig);
-        cla(ui.observedAxes);
         if isempty(frames)
             title(ui.observedAxes,'No ScanImage display frames captured');
             axis(ui.observedAxes,'off');
@@ -427,7 +446,17 @@ end
             if ndims(image) > 2, image=image(:,:,1); end
             canvas(y,x)=single(image);
         end
-        imagesc(ui.observedAxes,canvas);
+        if isgraphics(ui.observedImage,'image')
+            set(ui.observedImage,'CData',canvas, ...
+                'XData',[1 size(canvas,2)],'YData',[1 size(canvas,1)]);
+            set(ui.observedAxes,'CLimMode','auto');
+        else
+            ui.observedImage=imagesc(ui.observedAxes,canvas);
+            disableDefaultInteractivity(ui.observedAxes);
+            guidata(hFig,ui);
+        end
+        xlim(ui.observedAxes,[0.5 size(canvas,2)+0.5]);
+        ylim(ui.observedAxes,[0.5 size(canvas,1)+0.5]);
         axis(ui.observedAxes,'image','off');
         colormap(ui.observedAxes,gray(256));
         if isCompleted

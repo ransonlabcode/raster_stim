@@ -1,8 +1,9 @@
 function listener = startUdpEvalListener(localPort)
 %STARTUDPEVALLISTENER Authenticated local MATLAB UDP evaluator.
 % Commands are TOKEN <MATLAB code>, TOKEN NOWAIT <MATLAB code>, or
-% TOKEN TAIL <number-of-lines>. NOWAIT executes immediately without creating
-% a second MATLAB timer and without sending a reply.
+% TOKEN TAIL <number-of-lines>. TOKEN GRAB queues hSI.startGrab.
+% NOWAIT and GRAB queue execution on the MATLAB desktop command queue and
+% send no reply. Acquisition does not run inside the polling timer/evalc.
 % The token is written to C:\temp\mlkey.txt. Command-window output is
 % captured in C:\temp\matlab_command_window.log while the listener runs.
 
@@ -41,6 +42,7 @@ fprintf(1,'UDP MATLAB evaluator listening on port %d\n',localPort);
 fprintf(1,'Authorization token: %s\n',token);
 fprintf(1,'Command format: TOKEN <MATLAB code> or TOKEN TAIL <lines>\n');
 fprintf(1,'                 TOKEN NOWAIT <MATLAB code>\n');
+fprintf(1,'                 TOKEN GRAB (queued, no reply)\n');
 start(timerObj);
 
     function pollSocket(~,~)
@@ -75,6 +77,12 @@ start(timerObj);
             reply = 'ERROR unauthorized'; return;
         end
         code = strtrim(command(separator+1:end));
+        if strcmpi(code,'GRAB')
+            executeNowait(['assert(strcmpi(hSI.acqState,''idle''),' ...
+                '''ScanImage must be idle before Grab.''); hSI.startGrab;']);
+            reply = '';
+            return;
+        end
         nowait = regexp(code,'^NOWAIT\s+(.+)$','tokens','once','ignorecase');
         if ~isempty(nowait)
             executeNowait(strtrim(nowait{1}));
@@ -101,11 +109,14 @@ start(timerObj);
     end
 
     function executeNowait(code)
-        % Keep this synchronous with the listener callback. In particular,
-        % do not schedule ScanImage acquisition calls on another MATLAB
-        % timer, which can run concurrently with NI-DAQ/ScanImage callbacks.
+        % R2019b desktop service: enqueue exactly once, then return to the
+        % polling callback. No evalc, extra timer, or acquisition result wait.
+        % This Java service is undocumented; fail rather than falling back
+        % to running acquisition from inside a timer callback.
         try
-            evalin('base',code);
+            assert(usejava('desktop'), ...
+                'Queued NOWAIT commands require the MATLAB desktop.');
+            javaMethod('consoleEval','com.mathworks.mlservices.MLExecuteServices',code);
         catch ME
             warning('startUdpEvalListener:NowaitEval','%s', ...
                 ME.getReport('basic','hyperlinks','off'));

@@ -31,6 +31,7 @@ end
 
 % Start control first so its token and UDP endpoint are ready during SI startup.
 listener = startUdpEvalListener(5010);
+grabListener = startUdpGrabListener(5011);
 
 % Initialize ScanImage with the specified MDF to bypass its MDF chooser.
 mdfPath = fullfile(repoRoot,'config','Machine_Data_File_PhotoStimulation.m');
@@ -38,6 +39,7 @@ assert(isfile(mdfPath),'Repository MDF is missing: %s',mdfPath);
 try
     [hSI,hSICtl] = scanimage(mdfPath);
 catch ME
+    try grabListener.stop(); catch, end
     try listener.stop(); catch, end
     rethrow(ME);
 end
