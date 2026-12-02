@@ -2,6 +2,10 @@
 
 MATLAB/ScanImage software for preparing and testing raster-synchronised digital photostimulation waveforms.
 
+For the current architecture, design decisions, operating sequence and known
+limitations, read the [agent handover](docs/AGENT_HANDOVER.md). It supersedes
+historical workflow descriptions below where they differ.
+
 The current implementation includes:
 
 - 1 MHz hardware-timed digital TTL output on a selected DAQ line.
@@ -85,11 +89,14 @@ With laser and PMTs off:
 
 In the GUI:
 
-1. Select a pattern and stimulation schedule.
+1. Select a pattern, stimulation schedule, and trigger mode before PREP.
 2. Press **RESET COUNTER** while ScanImage is idle. This starts the monitor first, waits the configured lead time, then starts the frame divider.
 3. Press **PREP** to build and load the waveform.
-4. Press **ARM** before starting acquisition.
-5. Start a ScanImage grab.
+4. Press **ARM**. **Wait for Trigger button** is the default trigger mode.
+5. Start a ScanImage grab, then press **Trigger** to send the simulated hardware
+   TTL. Playback starts at the next aligned volume edge. **Next volume on ARM**
+   is available for automatic operation. PREP/ARM can also run during Grab when
+   the previously started volume counter remains aligned.
 6. Use **STOP** to stop stimulation output. The persistent volume counter is deliberately left running.
 
 The GUI displays the absolute hardware volume count separately from the stimulation-relative count. `generatedSamples` is only meaningful while the output task is armed; after completion the final value is retained.

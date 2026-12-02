@@ -54,6 +54,54 @@ The default output sample clock is ScanImage's resonant timebase on PXI_Trig6
 ticks. Each PREP uses one timing snapshot for both duration and raster building.
 Counter creation/reset and changes to the divider plane count remain idle-only.
 
+## Optional external TTL arm
+
+For manual GUI operation, select **Wait for Trigger button** (the GUI default),
+then PREP, ARM, and press **Trigger**. PREP creates the counter-3 TTL simulator;
+the button emits its single digital pulse and disables until the next PREP.
+Playback waits for the next aligned volume edge. **Next volume on ARM**
+retains the original automatic behavior. Set this choice before PREP.
+STOP and GUI close release the simulator along with the stimulation tasks.
+The volume divider continues through stimulation STOP.
+
+PREP accepts `externalArmSource`. An empty string keeps the normal next-volume
+ARM behavior. For a physical TTL input, specify a verified free PFI terminal:
+
+```matlab
+photoStimPrep(0.5, struct('externalArmSource','/PXI1Slot4/PFIx'));
+photoStimVolumeController.arm();
+```
+
+Replace `PFIx` with the selected input. Counter 2's default pulse output is
+PFI12, so PFI12 must not also be selected as its external arm input. Check
+physical wiring and task allocations before selecting a physical terminal.
+ARM starts the DO task listening, then starts the counter waiting for the
+external rising edge. Subsequent volume edges are ignored until that TTL.
+The next rising volume edge then generates a single counter pulse that starts
+the entire finite DO record. Further volume/TTL edges cannot replay the record;
+PREP/ARM are required for another request. The volume divider is never reset
+by this operation. Counter 2 adds a programmed 100 ns initial delay, plus
+hardware routing and resonant-clock sampling latency; calibrate that fixed
+offset if necessary.
+
+`externalArmSource` persists between PREP calls; explicitly pass `''` to return
+to normal ARM. STATUS reports the selected source and
+`waitingForExternalSequence` while an armed task has generated no samples.
+This status combines waiting for TTL and waiting for the subsequent volume;
+it does not distinguish those two hardware states.
+
+The commissioning test uses counter 3 as a controllable digital pulse output,
+internally routed from `/PXI1Slot4/Ctr3InternalOutput` to counter 2's arm input.
+It requires no loopback wire. Its default physical pulse output is PFI13.
+Counter 2's output is internally routed to the DO start trigger. Neither test
+route alters ScanImage's frame clock or the resonant sample clock.
+
+Run `diagnostics/test_external_arm.py` against an idle initialized session.
+It starts Grab through UDPWithEvents port 5011, verifies no output before TTL,
+emits the TTL, checks playback begins with the next observed volume count,
+verifies exact finite-record completion and no later replay, then restores
+the acquisition settings and releases the test pulse task.
+
 For N >= 4 frames per volume, the divider uses an initial delay of N+1
 frame-clock ticks, followed by a repeating N-tick pulse period. Output uses
 the rising edge: with five planes the intended trigger frames are 6, 11, 16,
