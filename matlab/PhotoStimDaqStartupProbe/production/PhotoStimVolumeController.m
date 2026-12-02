@@ -1,5 +1,6 @@
 classdef PhotoStimVolumeController < handle
-    %PHOTOSTIMVOLUMECONTROLLER Prepared/retriggered PXI4 volume stimulation.
+    %PHOTOSTIMVOLUMECONTROLLER Finite PXI4 stimulation on hardware volume edges.
+    % PREP/ARM may run during Grab with an already aligned volume counter.
     properties (SetAccess=private)
         hSI
         hDividerTask = []
@@ -77,10 +78,11 @@ classdef PhotoStimVolumeController < handle
             if nargin < 2 || isempty(options), options = struct(); end
             assert(strcmp(obj.outputMode,'stimulation'), ...
                 'PREP is unavailable in imaging mode; switch to stimulation mode first.');
-            obj.stopStimTasks();
             assert(isfield(options,'stimDurationS') && isfinite(options.stimDurationS) && ...
                 options.stimDurationS > 0, ...
                 'prep requires a positive stimDurationS in seconds.');
+            obj.validateRunningCounter();
+            obj.stopStimTasks();
             obj.stimDurationS = options.stimDurationS;
             obj.completed = false;
             obj.validationReady = false;
@@ -114,13 +116,19 @@ classdef PhotoStimVolumeController < handle
                 'checkerSizePixels',obj.checkerSizePixels, ...
                 'recordVolumes',obj.requestedVolumes);
             if strcmp(obj.sampleClockMode,'resonanttimebase')
-                [obj.waveform,obj.timing] = buildPhotoStimResonantTTL(obj.hSI,buildOptions);
-                obj.sampleClockSource = obj.timing.sampleClockSource;
-                obj.sampleRateHz = obj.timing.sampleRateHz;
+                [newWaveform,newTiming] = buildPhotoStimResonantTTL(previewTiming,buildOptions);
             elseif strcmp(obj.sampleClockMode,'onboard')
-                [obj.waveform,obj.timing] = buildPhotoStimPlaceholderVolumeTTL(obj.hSI,buildOptions);
+                [newWaveform,newTiming] = buildPhotoStimPlaceholderVolumeTTL(previewTiming,buildOptions);
             else
                 error('Unsupported sampleClockMode: %s',obj.sampleClockMode);
+            end
+            % Use one timing snapshot for duration and raster generation.
+            % The independent volume divider/monitor survive replacement.
+            obj.waveform = newWaveform;
+            obj.timing = newTiming;
+            if strcmp(obj.sampleClockMode,'resonanttimebase')
+                obj.sampleClockSource = obj.timing.sampleClockSource;
+                obj.sampleRateHz = obj.timing.sampleRateHz;
             end
             obj.completionTriggerTarget = 1;
             obj.lastDividerSyncTime = now;
@@ -144,6 +152,9 @@ classdef PhotoStimVolumeController < handle
         function arm(obj)
             assert(obj.prepared, 'Photostimulation must be prepared before ARM.');
             assert(~obj.armed, 'Photostimulation is already armed.');
+            obj.validateRunningCounter();
+            assert(obj.timing.framesPerVolume == obj.hSI.hStackManager.numFramesPerVolumeWithFlyback, ...
+                'Plane count changed after PREP; prepare the waveform again.');
             try
                 if ~obj.dividerRunning
                     assert(strcmpi(obj.hSI.acqState,'idle'), ...
@@ -164,10 +175,6 @@ classdef PhotoStimVolumeController < handle
                 % It must already be running before the first frame trigger.
                 % The persistent monitor was started by RESET COUNTER. Do
                 % not start an already-running counter task a second time.
-                if ~isempty(obj.hMonitorTask) && ~obj.volumeCountRunning
-                    obj.hMonitorTask.start();
-                    obj.volumeCountRunning=true;
-                end
                 obj.hOutputTask.start();
                 obj.completionTimer = timer('ExecutionMode','fixedSpacing', ...
                     'Period',0.01,'BusyMode','drop', ...
@@ -416,6 +423,15 @@ classdef PhotoStimVolumeController < handle
         end
     end
     methods (Access=private)
+        function validateRunningCounter(obj)
+            if strcmpi(obj.hSI.acqState,'idle'), return; end
+            assert(strcmpi(obj.hSI.acqState,'grab'), ...
+                'PREP/ARM during acquisition requires Grab mode.');
+            assert(obj.dividerRunning && obj.volumeCountRunning && ~isempty(obj.hMonitorTask), ...
+                'Reset/start the volume counter while idle before beginning Grab.');
+            assert(obj.dividerPlanes == obj.hSI.hStackManager.numFramesPerVolumeWithFlyback, ...
+                'Volume divider does not match the current plane count; reset it while idle.');
+        end
         function releaseTask(~,task)
             % DAQmx tasks must be stopped and unreserved before deletion.
             if isempty(task), return; end

@@ -41,6 +41,19 @@ continuous frame-to-volume divider while ScanImage is idle. PREP, ARM, and
 stimulation STOP leave that divider running; resetting or changing its plane
 count while acquisition is active is refused.
 
+PREP and ARM are supported during an ongoing Grab once that divider and its
+monitor are running and their plane count matches acquisition. PREP replaces
+the stimulation output task and buffer, leaving the volume counter's phase
+intact. If stimulation is playing, PREP stops it before building its replacement.
+ARM starts the prepared finite task, which waits for the next hardware volume
+edge. A volume edge that occurs during PREP is simply passed over; ARM does not
+select a particular numbered volume. PREP/ARM do not reset the counter.
+
+The default output sample clock is ScanImage's resonant timebase on PXI_Trig6
+(approximately 1 MHz), with waveform lengths expressed in integer scanner
+ticks. Each PREP uses one timing snapshot for both duration and raster building.
+Counter creation/reset and changes to the divider plane count remain idle-only.
+
 For N >= 4 frames per volume, the divider uses an initial delay of N+1
 frame-clock ticks, followed by a repeating N-tick pulse period. Output uses
 the rising edge: with five planes the intended trigger frames are 6, 11, 16,
