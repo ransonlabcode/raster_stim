@@ -68,6 +68,17 @@ must never reset or restart this divider. ctr1 is a count of divided volume
 edges, not the ScanImage software volume counter; it excludes the skipped
 first volume. Software polling of it is not the timing source for playback.
 
+Diagnostic exception: `resetVolumeCounter(true)` or
+`photoStimResetVolumeCounter(hSI,true)` explicitly allows reset during Grab.
+The GUI exposes it on the RESET COUNTER button's right-click menu. It stops
+and invalidates stimulation tasks first, then recreates/restarts the divider
+and monitor while acquisition continues. Re-PREP/ARM afterward. Status marks
+`counterResetDuringGrab=true` and increments `forcedCounterResetCount`. This
+does not preserve or recover plane alignment; the divided edge can now occur
+at any plane. A normal idle reset clears the marker. It is intended to isolate
+counter-reset effects from acquisition-restart effects. Use a pattern on all
+planes or track the changed plane phase when comparing line alignment.
+
 Single-plane mode bypasses ctr0 pulse generation and uses the frame signal
 directly. Two- and three-frame volumes are explicitly rejected: the divider
 requires at least two low and two high ticks. GUI plane polling occurs while

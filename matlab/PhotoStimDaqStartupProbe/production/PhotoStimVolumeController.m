@@ -48,6 +48,8 @@ classdef PhotoStimVolumeController < handle
         lastGeneratedSamples = NaN
         lastDividerSyncTime = 0
         dividerPlanes = NaN
+        counterResetDuringGrab = false
+        forcedCounterResetCount = 0
         dividerRunning = false
         volumeCountRunning = false
         counterStartLeadS = 0.005
@@ -258,6 +260,8 @@ classdef PhotoStimVolumeController < handle
                 'divideBy',fieldOr(obj.timing,'divideBy',NaN), ...
                 'detectedPlanes',fieldOr(obj.timing,'framesPerVolume',NaN), ...
                 'dividerPlanes',obj.dividerPlanes,'counterRunning',obj.dividerRunning, ...
+                'counterResetDuringGrab',obj.counterResetDuringGrab, ...
+                'forcedCounterResetCount',obj.forcedCounterResetCount, ...
                 'volumeCountRunning',obj.volumeCountRunning, ...
                 'counterStartLeadMs',1000*obj.counterStartLeadS, ...
                 'lineBlockSize',obj.lineBlockSize,'lastError',obj.lastError);
@@ -317,10 +321,19 @@ classdef PhotoStimVolumeController < handle
         function n = expectedWaveformPlays(obj)
             if ~isfinite(obj.requestedVolumes) || obj.requestedVolumes <= 0, n=NaN; else, n=1; end
         end
-        function resetVolumeCounter(obj)
-            assert(strcmpi(obj.hSI.acqState,'idle'), ...
-                'Reset the volume counter before starting acquisition.');
-            assert(~obj.armed,'Stop stimulation before resetting the volume counter.');
+        function resetVolumeCounter(obj,force)
+            if nargin < 2, force=false; end
+            validateattributes(force,{'logical','numeric'},{'scalar','binary'});
+            duringGrab=strcmpi(obj.hSI.acqState,'grab');
+            assert(strcmpi(obj.hSI.acqState,'idle') || (force && duringGrab), ...
+                'Reset while idle, or explicitly force a diagnostic reset during Grab.');
+            if force
+                % Stop the dependent DO/arm gate before changing its source.
+                % A mid-Grab reset deliberately loses volume-plane alignment.
+                obj.stopStimTasks();
+            else
+                assert(~obj.armed,'Stop stimulation before resetting the volume counter.');
+            end
             currentPlanes=obj.hSI.hStackManager.numFramesPerVolumeWithFlyback;
             if isempty(obj.timing) || ~isstruct(obj.timing) || ...
                     ~isfield(obj.timing,'framesPerVolume')
@@ -334,6 +347,9 @@ classdef PhotoStimVolumeController < handle
             obj.configureDividerTask();
             obj.configureVolumeCountTask();
             obj.startVolumeCounter();
+            obj.armCountBaseline=0;
+            obj.counterResetDuringGrab=duringGrab;
+            if duringGrab, obj.forcedCounterResetCount=obj.forcedCounterResetCount+1; end
             obj.lastError='';
         end
         function startVolumeCounter(obj)

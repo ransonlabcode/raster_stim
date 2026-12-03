@@ -54,6 +54,14 @@ The default output sample clock is ScanImage's resonant timebase on PXI_Trig6
 ticks. Each PREP uses one timing snapshot for both duration and raster building.
 Counter creation/reset and changes to the divider plane count remain idle-only.
 
+For diagnosing phase changes, right-click **RESET COUNTER** and choose
+**Force reset during Grab (diagnostic)**. Equivalently, call
+`photoStimResetVolumeCounter(hSI,true)`. This stops stimulation, resets the
+divider/monitor while Grab continues, and marks the plane phase as unknown.
+PREP/ARM again to test. The next normal idle reset restores the usual startup
+sequence and clears the diagnostic marker. Use a pattern on all planes when
+comparing alignment, since a forced reset can move the trigger to another plane.
+
 ## Optional external TTL arm
 
 For manual GUI operation, select **Wait for Trigger button** (the GUI default),

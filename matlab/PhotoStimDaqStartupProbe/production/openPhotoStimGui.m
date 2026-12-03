@@ -48,6 +48,11 @@ ui.outputMode = uicontrol(hFig,'Style','popupmenu', ...
 ui.resetCounter = uicontrol(hFig,'Style','pushbutton','String','RESET COUNTER', ...
     'Tag','PhotoStimGuiResetCounter','Position',[320 634 130 30], ...
     'Callback',@resetCounterCallback);
+resetMenu=uicontextmenu(hFig);
+uimenu(resetMenu,'Label','Force reset during Grab (diagnostic)', ...
+    'Callback',@(~,~)resetCounterCallback([],[],true));
+set(ui.resetCounter,'UIContextMenu',resetMenu, ...
+    'TooltipString','Normal reset: idle only. Right-click for forced reset during Grab; volume plane phase is then unknown.');
 ui.prep = uicontrol(hFig,'Style','pushbutton','String','PREP', ...
     'Tag','PhotoStimGuiPrep','Position',[320 672 90 30],'Callback',@prepCallback);
 ui.arm = uicontrol(hFig,'Style','pushbutton','String','ARM', ...
@@ -269,14 +274,19 @@ end
         startingGrab=false;
     end
 
-    function resetCounterCallback(~,~)
+    function resetCounterCallback(~,~,force)
+        if nargin < 3, force=false; end
         ui=guidata(hFig);
         try
-            set(ui.statusText,'String','Resetting volume counter before acquisition...');
+            set(ui.statusText,'String','Resetting volume counter...');
             drawnow;
-            s=photoStimResetVolumeCounter(hSI);
+            s=photoStimResetVolumeCounter(hSI,force);
+            if s.counterResetDuringGrab
+                addLog('FORCED RESET during Grab: stimulation stopped; volume-plane phase unknown. PREP/ARM again.');
+            else
             addLog(sprintf('%s  VOLUME COUNTER RESET (%d planes)', ...
                 datestr(now,'HH:MM:SS.FFF'),s.detectedPlanes));
+            end
             updateStatusFields(s);
         catch ME
             addLog(['COUNTER RESET ERROR: ' ME.message]);
